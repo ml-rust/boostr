@@ -112,6 +112,7 @@ mod tests {
     #[test]
     fn weights_sum_to_one_and_end_points_land_on_inputs() {
         let t = taps(1001, 1024);
+        #[allow(clippy::needless_range_loop)]
         for j in 0..1024 {
             let s: f32 = (0..4).map(|k| t.weight[k][j]).sum();
             assert!((s - 1.0).abs() < 1e-6, "output {j}: {s}");

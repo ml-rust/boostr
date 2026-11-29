@@ -23,6 +23,7 @@ where
             .permute(&[0, 2, 3, 1])
             .and_then(|t| t.contiguous())
             .unwrap_or_else(|e| panic!("permute input {:?} to NHWC: {e}", nchw.shape())),
+        other => unreachable!("unsupported ConvLayout: {other:?}"),
     };
     if exec.dtype == DType::F32 {
         ordered
@@ -56,6 +57,7 @@ where
         ConvLayout::Nhwc => wide
             .permute(&[0, 3, 1, 2])
             .unwrap_or_else(|e| panic!("permute output {:?} to NCHW: {e}", wide.shape())),
+        other => unreachable!("unsupported ConvLayout: {other:?}"),
     };
     let nchw = nchw
         .contiguous()

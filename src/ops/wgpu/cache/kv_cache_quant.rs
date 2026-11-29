@@ -59,13 +59,13 @@ pub(super) fn dispatch(
 ) -> Result<()> {
     let cache = client.pipeline_cache();
     let module = cache.get_or_create_module(entry, shader_src);
-    let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+    let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
         num_storage_buffers: num_storage,
         num_uniform_buffers: 1,
         num_readonly_storage: num_readonly,
     });
     let pipeline = cache.get_or_create_pipeline(entry, entry, &module, &layout);
-    let bind_group = cache.create_bind_group(&layout, bufs);
+    let bind_group = cache.create_bind_group(&layout, bufs)?;
 
     let mut encoder = client
         .wgpu_device()

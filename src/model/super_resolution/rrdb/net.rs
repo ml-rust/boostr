@@ -263,6 +263,7 @@ fn edge_padding(layout: ConvLayout, pad_h: usize, pad_w: usize) -> Vec<usize> {
     match layout {
         ConvLayout::Nchw => vec![0, pad_w, 0, pad_h],
         ConvLayout::Nhwc => vec![0, 0, 0, pad_w, 0, pad_h],
+        other => unreachable!("unsupported ConvLayout: {other:?}"),
     }
 }
 
@@ -271,6 +272,7 @@ fn spatial_dims(layout: ConvLayout) -> (isize, isize) {
     match layout {
         ConvLayout::Nchw => (2, 3),
         ConvLayout::Nhwc => (1, 2),
+        other => unreachable!("unsupported ConvLayout: {other:?}"),
     }
 }
 

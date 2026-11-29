@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::ops::impl_generic::inference::{HalfLogits, grammar_mask_any_float_impl};
 use crate::ops::traits::inference::grammar::{DeviceGrammarDfa, GrammarDfaOps};
 use numr::dtype::DType;
-use numr::runtime::wgpu::shaders::LayoutKey;
+use numr::runtime::wgpu::LayoutKey;
 use numr::runtime::wgpu::{WgpuClient, WgpuRuntime};
 use numr::tensor::Tensor;
 
@@ -109,7 +109,7 @@ fn mask_f32(
             &logits_buf,
             &params_buf,
         ],
-    );
+    )?;
     let f32_bytes = std::mem::size_of::<f32>() as u64;
     let mut encoder =
         client

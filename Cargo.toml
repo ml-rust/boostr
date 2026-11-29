@@ -31,7 +31,7 @@ exclude = [
 bench = false
 
 [dependencies]
-numr = "0.15.1"
+numr = "1.0"
 half = { version = "2", features = ["bytemuck"] }
 thiserror = "2.0"
 serde = { version = "1", features = ["derive"] }
@@ -139,9 +139,9 @@ super-resolution = []
 
 # Backend features (passed through to numr)
 cpu = []
-cuda = ["numr/cuda", "dep:cudarc"]
+cuda = ["numr/cuda-raw-interop", "dep:cudarc"]
 nccl = ["numr/nccl"]
-wgpu = ["numr/wgpu", "dep:wgpu", "dep:bytemuck"]
+wgpu = ["numr/wgpu-raw-interop", "dep:wgpu", "dep:bytemuck"]
 
 # Distributed inference
 #

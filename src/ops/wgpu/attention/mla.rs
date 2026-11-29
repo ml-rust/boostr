@@ -107,7 +107,7 @@ impl MlaOps<WgpuRuntime> for WgpuClient {
         let module = cache.get_or_create_module("sdpa_forward_f32", SDPA_SHADER_SOURCE);
 
         // Shader bindings: 0=q(read), 1=k(read), 2=v(read), 3=out(rw)
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 4,
             num_uniform_buffers: 1,
             num_readonly_storage: 3,
@@ -116,7 +116,7 @@ impl MlaOps<WgpuRuntime> for WgpuClient {
             cache.get_or_create_pipeline("sdpa_forward_f32", "sdpa_forward_f32", &module, &layout);
 
         let bind_group =
-            cache.create_bind_group(&layout, &[&q_buf, &k_buf, &v_buf, &out_buf, &params_buf]);
+            cache.create_bind_group(&layout, &[&q_buf, &k_buf, &v_buf, &out_buf, &params_buf])?;
 
         let total_queries = (batch_size * num_heads * seq_len_q) as u32;
         let workgroups = total_queries.div_ceil(256);

@@ -12,7 +12,7 @@ use crate::ops::traits::inference::sampling::SamplingOps;
 use crate::ops::traits::inference::sampling_probs::FilterRule;
 use crate::ops::traits::inference::sampling_scratch::SamplingScratch;
 use numr::dtype::DType;
-use numr::runtime::wgpu::shaders::LayoutKey;
+use numr::runtime::wgpu::LayoutKey;
 use numr::runtime::wgpu::{WgpuClient, WgpuRuntime};
 use numr::tensor::Tensor;
 
@@ -142,7 +142,7 @@ impl SamplingOps<WgpuRuntime> for WgpuClient {
             &layout,
         );
         let bind_group =
-            cache.create_bind_group(&layout, &[&ids_buf, &counts_buf, &logits_buf, &params_buf]);
+            cache.create_bind_group(&layout, &[&ids_buf, &counts_buf, &logits_buf, &params_buf])?;
         submit_pass(
             self,
             "apply_sampling_penalties",

@@ -158,14 +158,15 @@ impl DequantOps<WgpuRuntime> for WgpuClient {
         // Create pipeline
         let cache = self.pipeline_cache();
         let module = cache.get_or_create_module(entry_point, &shader_source);
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 2,
             num_uniform_buffers: 1,
             num_readonly_storage: 0,
         });
         let pipeline = cache.get_or_create_pipeline(entry_point, entry_point, &module, &layout);
 
-        let bind_group = cache.create_bind_group(&layout, &[&input_buf, &output_buf, &params_buf]);
+        let bind_group =
+            cache.create_bind_group(&layout, &[&input_buf, &output_buf, &params_buf])?;
 
         // Dispatch
         let mut encoder =

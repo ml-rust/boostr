@@ -79,7 +79,7 @@ pub fn dispatch_int4_gemm(
 
     let cache = client.pipeline_cache();
     let module = cache.get_or_create_module(entry_point, &shader_source);
-    let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+    let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
         num_storage_buffers: 5,
         num_uniform_buffers: 1,
         num_readonly_storage: 0,
@@ -88,7 +88,7 @@ pub fn dispatch_int4_gemm(
     let bind_group = cache.create_bind_group(
         &layout,
         &[&inp_buf, &qw_buf, &sc_buf, &zr_buf, &out_buf, &params_buf],
-    );
+    )?;
 
     let mut encoder =
         client
@@ -158,7 +158,7 @@ pub fn dispatch_int4_gemm_gptq(
 
     let cache = client.pipeline_cache();
     let module = cache.get_or_create_module(entry_point, &shader_source);
-    let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+    let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
         num_storage_buffers: 6,
         num_uniform_buffers: 1,
         num_readonly_storage: 0,
@@ -175,7 +175,7 @@ pub fn dispatch_int4_gemm_gptq(
             &out_buf,
             &params_buf,
         ],
-    );
+    )?;
 
     let mut encoder =
         client
@@ -249,7 +249,7 @@ pub fn dispatch_marlin_gemm(
 
     let cache = client.pipeline_cache();
     let module = cache.get_or_create_module(entry_point, &shader_source);
-    let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+    let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
         num_storage_buffers: 5,
         num_uniform_buffers: 1,
         num_readonly_storage: 0,
@@ -258,7 +258,7 @@ pub fn dispatch_marlin_gemm(
     let bind_group = cache.create_bind_group(
         &layout,
         &[&inp_buf, &wt_buf, &sc_buf, &zr_buf, &out_buf, &params_buf],
-    );
+    )?;
 
     let mut encoder =
         client

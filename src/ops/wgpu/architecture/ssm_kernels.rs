@@ -130,7 +130,7 @@ impl SsmKernelOps<WgpuRuntime> for WgpuClient {
 
         let cache = self.pipeline_cache();
         let module = cache.get_or_create_module("ssd_state_passing_f32", SSD_STATE_PASSING_SHADER);
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 3,
             num_uniform_buffers: 1,
             num_readonly_storage: 2,
@@ -143,7 +143,7 @@ impl SsmKernelOps<WgpuRuntime> for WgpuClient {
         );
 
         let bind_group =
-            cache.create_bind_group(&layout, &[&states_buf, &da_buf, &out_buf, &params_buf]);
+            cache.create_bind_group(&layout, &[&states_buf, &da_buf, &out_buf, &params_buf])?;
 
         let total_threads = (batch * nheads * headdim * dstate) as u32;
         let workgroup_size = 256u32;

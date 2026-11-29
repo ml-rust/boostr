@@ -249,7 +249,7 @@ impl QuantMatmulOps<WgpuRuntime> for WgpuClient {
         // Create pipeline
         let cache = self.pipeline_cache();
         let module = cache.get_or_create_module(entry_point, &shader_source);
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 3,
             num_uniform_buffers: 1,
             num_readonly_storage: 0,
@@ -257,7 +257,7 @@ impl QuantMatmulOps<WgpuRuntime> for WgpuClient {
         let pipeline = cache.get_or_create_pipeline(entry_point, entry_point, &module, &layout);
 
         let bind_group =
-            cache.create_bind_group(&layout, &[&act_buf, &weight_buf, &output_buf, &params_buf]);
+            cache.create_bind_group(&layout, &[&act_buf, &weight_buf, &output_buf, &params_buf])?;
 
         // Dispatch 2D: ceil(N/16) x ceil(M/16)
         let mut encoder =

@@ -175,7 +175,7 @@ impl FlashAttentionOps<WgpuRuntime> for WgpuClient {
         let cache = self.pipeline_cache();
         let module = cache.get_or_create_module("flash_attention_fwd_f32", FLASH_SHADER_SOURCE);
 
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 6,
             num_uniform_buffers: 1,
             num_readonly_storage: 4,
@@ -198,7 +198,7 @@ impl FlashAttentionOps<WgpuRuntime> for WgpuClient {
                 &lse_buf,
                 &params_buf,
             ],
-        );
+        )?;
 
         // Dispatch
         let total_queries = (batch_size * num_heads * seq_len_q) as u32;

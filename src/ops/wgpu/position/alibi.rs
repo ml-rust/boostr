@@ -72,7 +72,7 @@ impl AlibiOps<WgpuRuntime> for WgpuClient {
         let cache = self.pipeline_cache();
         let module = cache.get_or_create_module("alibi_add_bias_f32", SHADER_SOURCE);
 
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 1,
             num_uniform_buffers: 1,
             num_readonly_storage: 0,
@@ -84,7 +84,7 @@ impl AlibiOps<WgpuRuntime> for WgpuClient {
             &layout,
         );
 
-        let bind_group = cache.create_bind_group(&layout, &[&scores_buf, &params_buf]);
+        let bind_group = cache.create_bind_group(&layout, &[&scores_buf, &params_buf])?;
 
         let total_elems = (batch_size * num_heads * seq_len_q * seq_len_k) as u32;
         let workgroups = total_elems.div_ceil(256);
@@ -146,7 +146,7 @@ impl AlibiOps<WgpuRuntime> for WgpuClient {
         let cache = self.pipeline_cache();
         let module = cache.get_or_create_module("alibi_add_bias_causal_f32", SHADER_SOURCE);
 
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 1,
             num_uniform_buffers: 1,
             num_readonly_storage: 0,
@@ -158,7 +158,7 @@ impl AlibiOps<WgpuRuntime> for WgpuClient {
             &layout,
         );
 
-        let bind_group = cache.create_bind_group(&layout, &[&scores_buf, &params_buf]);
+        let bind_group = cache.create_bind_group(&layout, &[&scores_buf, &params_buf])?;
 
         let total_elems = (batch_size * num_heads * seq_len_q * seq_len_k) as u32;
         let workgroups = total_elems.div_ceil(256);

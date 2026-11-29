@@ -61,7 +61,7 @@ fn dispatch_kernel(
     // For 3-buffer ops (sgd/adagrad), state1 is unused but must exist.
     let (num_storage, num_readonly) = (4u32, 1u32);
 
-    let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+    let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
         num_storage_buffers: num_storage,
         num_uniform_buffers: 1,
         num_readonly_storage: num_readonly,
@@ -70,7 +70,7 @@ fn dispatch_kernel(
 
     let mut all_bufs: Vec<&wgpu::Buffer> = buffers.to_vec();
     all_bufs.push(&params_buf);
-    let bind_group = cache.create_bind_group(&layout, &all_bufs);
+    let bind_group = cache.create_bind_group(&layout, &all_bufs)?;
 
     let workgroups = params.n.div_ceil(256);
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::ops::traits::inference::sampling_scratch::SamplingScratch;
-use numr::runtime::wgpu::shaders::LayoutKey;
+use numr::runtime::wgpu::LayoutKey;
 use numr::runtime::wgpu::{WgpuClient, WgpuRuntime, get_buffer};
 use numr::tensor::Tensor;
 use wgpu::{Buffer, BufferUsages};
@@ -175,7 +175,7 @@ pub(super) fn dispatch_logits_to_token(
             &output_buf,
             &params_buf,
         ],
-    );
+    )?;
     submit_pass(client, "logits_to_token", &pipeline, &bind_group, 1);
     Ok(())
 }

@@ -71,6 +71,7 @@ impl SrExecution {
         match self.layout {
             ConvLayout::Nchw => 1,
             ConvLayout::Nhwc => 3,
+            other => unreachable!("unsupported ConvLayout: {other:?}"),
         }
     }
 
@@ -96,6 +97,7 @@ impl SrExecution {
         match self.layout {
             ConvLayout::Nchw => [n, c, h, w],
             ConvLayout::Nhwc => [n, h, w, c],
+            other => unreachable!("unsupported ConvLayout: {other:?}"),
         }
     }
 }
@@ -118,6 +120,12 @@ pub fn weight_for_layout<R: Runtime>(weight: &Tensor<R>, layout: ConvLayout) -> 
     let ordered = match layout {
         ConvLayout::Nchw => weight.clone(),
         ConvLayout::Nhwc => weight.permute(&[0, 2, 3, 1])?,
+        other => {
+            return Err(Error::InvalidArgument {
+                arg: "layout",
+                reason: format!("unsupported ConvLayout: {other:?}"),
+            });
+        }
     };
     Ok(ordered.contiguous()?)
 }
@@ -126,6 +134,7 @@ fn layout_name(layout: ConvLayout) -> &'static str {
     match layout {
         ConvLayout::Nchw => "NCHW",
         ConvLayout::Nhwc => "NHWC",
+        _ => "unknown",
     }
 }
 
@@ -133,6 +142,7 @@ fn layout_order(layout: ConvLayout) -> &'static str {
     match layout {
         ConvLayout::Nchw => "[N, C, H, W]",
         ConvLayout::Nhwc => "[N, H, W, C]",
+        _ => "a supported 4-D layout",
     }
 }
 

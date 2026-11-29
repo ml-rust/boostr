@@ -104,7 +104,7 @@ impl KvCacheOps<WgpuRuntime> for WgpuClient {
         let cache = self.pipeline_cache();
         let module = cache.get_or_create_module("kv_cache_update_f32", KV_CACHE_SHADER_SOURCE);
 
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 4,
             num_uniform_buffers: 1,
             num_readonly_storage: 2,
@@ -120,7 +120,7 @@ impl KvCacheOps<WgpuRuntime> for WgpuClient {
         let bind_group = cache.create_bind_group(
             &layout,
             &[&new_k_buf, &new_v_buf, &k_buf, &v_buf, &params_buf],
-        );
+        )?;
 
         let total_elems = (batch_size * num_heads * new_len * head_dim) as u32;
         let workgroups = total_elems.div_ceil(256);
@@ -219,7 +219,7 @@ impl KvCacheOps<WgpuRuntime> for WgpuClient {
         let module =
             cache.get_or_create_module("reshape_and_cache_f32", RESHAPE_CACHE_SHADER_SOURCE);
 
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 5,
             num_uniform_buffers: 1,
             num_readonly_storage: 3,
@@ -242,7 +242,7 @@ impl KvCacheOps<WgpuRuntime> for WgpuClient {
                 &value_cache_buf,
                 &params_buf,
             ],
-        );
+        )?;
 
         let total_elems = (num_tokens * num_heads * head_dim) as u32;
         let workgroups = total_elems.div_ceil(256);

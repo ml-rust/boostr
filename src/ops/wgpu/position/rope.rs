@@ -98,7 +98,7 @@ fn launch_rope_shader(
     out_buf: &wgpu::Buffer,
     params_bytes: &[u8],
     num_workgroups: u32,
-) {
+) -> Result<()> {
     let params_buf = client.wgpu_device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("rope_params"),
         size: params_bytes.len() as u64,
@@ -112,7 +112,7 @@ fn launch_rope_shader(
     let cache = client.pipeline_cache();
     let module = cache.get_or_create_module(entry_point, shader_source);
 
-    let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+    let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
         num_storage_buffers: 4,
         num_uniform_buffers: 1,
         num_readonly_storage: 3,
@@ -120,7 +120,7 @@ fn launch_rope_shader(
     let pipeline = cache.get_or_create_pipeline(entry_point, entry_point, &module, &layout);
 
     let bind_group =
-        cache.create_bind_group(&layout, &[x_buf, cos_buf, sin_buf, out_buf, &params_buf]);
+        cache.create_bind_group(&layout, &[x_buf, cos_buf, sin_buf, out_buf, &params_buf])?;
 
     let mut encoder =
         client
@@ -140,6 +140,7 @@ fn launch_rope_shader(
     client
         .wgpu_queue()
         .submit(std::iter::once(encoder.finish()));
+    Ok(())
 }
 
 impl RoPEOps<WgpuRuntime> for WgpuClient {
@@ -216,7 +217,7 @@ impl RoPEOps<WgpuRuntime> for WgpuClient {
             &out_buf,
             bytemuck::bytes_of(&params),
             workgroups,
-        );
+        )?;
 
         attach_rope_backward(
             x,
@@ -300,7 +301,7 @@ impl RoPEOps<WgpuRuntime> for WgpuClient {
             &out_buf,
             bytemuck::bytes_of(&params),
             workgroups,
-        );
+        )?;
 
         attach_rope_backward(
             x,
@@ -389,7 +390,7 @@ impl RoPEOps<WgpuRuntime> for WgpuClient {
             &out_buf,
             bytemuck::bytes_of(&params),
             workgroups,
-        );
+        )?;
 
         attach_rope_backward(
             x,

@@ -81,7 +81,7 @@ impl FusedFp8TrainingOps<WgpuRuntime> for WgpuClient {
         let cache = self.pipeline_cache();
         let module = cache.get_or_create_module("fused_grad_unscale_clip_f32", SHADER_SOURCE);
 
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 3, // grad(read), out(rw), result(rw)
             num_uniform_buffers: 1,
             num_readonly_storage: 1,
@@ -94,7 +94,7 @@ impl FusedFp8TrainingOps<WgpuRuntime> for WgpuClient {
         );
 
         let bind_group =
-            cache.create_bind_group(&layout, &[&grad_buf, &out_buf, &result_buf, &params_buf]);
+            cache.create_bind_group(&layout, &[&grad_buf, &out_buf, &result_buf, &params_buf])?;
 
         let workgroups = (n as u32).div_ceil(256);
         let mut encoder =
@@ -177,8 +177,8 @@ impl FusedFp8TrainingOps<WgpuRuntime> for WgpuClient {
                 get_buffer(dummy.storage().ptr()).ok_or_else(|| Error::KernelError {
                     reason: "dummy buffer not found".into(),
                 })?;
-            let clip_bind_group =
-                cache.create_bind_group(&layout, &[&dummy_buf, &out_buf, &result_buf, &params_buf]);
+            let clip_bind_group = cache
+                .create_bind_group(&layout, &[&dummy_buf, &out_buf, &result_buf, &params_buf])?;
 
             let mut encoder2 =
                 self.wgpu_device()

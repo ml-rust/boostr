@@ -64,14 +64,14 @@ pub fn dispatch_nf4_dequant(
 
     let cache = client.pipeline_cache();
     let module = cache.get_or_create_module(entry_point, &shader_source);
-    let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+    let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
         num_storage_buffers: 3,
         num_uniform_buffers: 1,
         num_readonly_storage: 0,
     });
     let pipeline = cache.get_or_create_pipeline(entry_point, entry_point, &module, &layout);
     let bind_group =
-        cache.create_bind_group(&layout, &[&data_buf, &abs_buf, &out_buf, &params_buf]);
+        cache.create_bind_group(&layout, &[&data_buf, &abs_buf, &out_buf, &params_buf])?;
 
     let mut encoder =
         client
@@ -135,7 +135,7 @@ pub fn dispatch_nf4_gemm(
 
     let cache = client.pipeline_cache();
     let module = cache.get_or_create_module(entry_point, &shader_source);
-    let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+    let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
         num_storage_buffers: 4,
         num_uniform_buffers: 1,
         num_readonly_storage: 0,
@@ -144,7 +144,7 @@ pub fn dispatch_nf4_gemm(
     let bind_group = cache.create_bind_group(
         &layout,
         &[&inp_buf, &wt_buf, &abs_buf, &out_buf, &params_buf],
-    );
+    )?;
 
     let mut encoder =
         client

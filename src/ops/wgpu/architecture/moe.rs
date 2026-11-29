@@ -121,7 +121,7 @@ impl MoEOps<WgpuRuntime> for WgpuClient {
 
         let cache = self.pipeline_cache();
         let module = cache.get_or_create_module("moe_routing_f32", MOE_ROUTING_SHADER);
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 3,
             num_uniform_buffers: 1,
             num_readonly_storage: 1,
@@ -132,7 +132,7 @@ impl MoEOps<WgpuRuntime> for WgpuClient {
         let bind_group = cache.create_bind_group(
             &layout,
             &[&logits_buf, &indices_buf, &weights_buf, &params_buf],
-        );
+        )?;
 
         let mut encoder =
             self.wgpu_device()
@@ -290,7 +290,7 @@ fn launch_grouped_gemm_wgpu(
 
     let cache = client.pipeline_cache();
     let module = cache.get_or_create_module("moe_grouped_gemm", MOE_GROUPED_GEMM_SHADER);
-    let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+    let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
         num_storage_buffers: 4,
         num_uniform_buffers: 1,
         num_readonly_storage: 3,
@@ -306,7 +306,7 @@ fn launch_grouped_gemm_wgpu(
             &output_buf,
             &params_buf,
         ],
-    );
+    )?;
 
     // grid_y uses total_tokens as a conservative upper bound — no CPU readback needed.
     // The shader reads offsets from device memory and guards: `if (row < count)`.

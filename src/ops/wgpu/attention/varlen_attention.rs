@@ -186,7 +186,7 @@ impl VarLenAttentionOps<WgpuRuntime> for WgpuClient {
         let cache = self.pipeline_cache();
         let module = cache.get_or_create_module("varlen_attention_fwd_f32", VARLEN_SHADER_SOURCE);
 
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 7,
             num_uniform_buffers: 1,
             num_readonly_storage: 5,
@@ -210,7 +210,7 @@ impl VarLenAttentionOps<WgpuRuntime> for WgpuClient {
                 &lse_buf,
                 &params_buf,
             ],
-        );
+        )?;
 
         let workgroups = (total_tokens_q as u32).div_ceil(256);
 

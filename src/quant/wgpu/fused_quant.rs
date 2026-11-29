@@ -91,7 +91,7 @@ impl FusedQuantOps<WgpuRuntime> for WgpuClient {
 
         let cache = self.pipeline_cache();
         let module = cache.get_or_create_module(entry_point, &shader_source);
-        let layout = cache.get_or_create_layout(numr::runtime::wgpu::shaders::LayoutKey {
+        let layout = cache.get_or_create_layout(numr::runtime::wgpu::LayoutKey {
             num_storage_buffers: 8,
             num_uniform_buffers: 1,
             num_readonly_storage: 0,
@@ -110,7 +110,7 @@ impl FusedQuantOps<WgpuRuntime> for WgpuClient {
                 &bufs[7],
                 &params_buf,
             ],
-        );
+        )?;
 
         let mut encoder =
             self.wgpu_device()

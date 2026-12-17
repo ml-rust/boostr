@@ -155,7 +155,7 @@ mod tests {
 
     fn install_provider() {
         // nexar's QUIC needs a process-wide rustls provider. A second install is a no-op error.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     /// Run `f` on its own thread with its own tokio runtime, as its own process would.

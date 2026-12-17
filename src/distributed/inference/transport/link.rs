@@ -114,7 +114,7 @@ mod tests {
     use super::*;
 
     async fn pair() -> (Arc<NexarClient>, Arc<NexarClient>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut clients = NexarClient::bootstrap_local(2, cpu_adapter())
             .await
             .unwrap();

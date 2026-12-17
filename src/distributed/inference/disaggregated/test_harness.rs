@@ -121,7 +121,7 @@ impl MockDecode {
 /// `n` connected clients in this process, sorted by rank.
 pub(crate) async fn local_clients(n: u32) -> Vec<NexarClient> {
     // nexar's QUIC needs a process-wide rustls provider. A second install is a no-op error.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut clients = NexarClient::bootstrap_local(n, cpu_adapter())
         .await
         .expect("bootstrap a local cluster");

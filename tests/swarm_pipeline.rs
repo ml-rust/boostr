@@ -99,7 +99,7 @@ struct Options {
 
 impl Swarm {
     async fn start(o: Options) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut clients = NexarClient::bootstrap_local(o.world, cpu_adapter())
             .await
             .unwrap();
@@ -329,7 +329,7 @@ async fn a_dropped_forward_frees_its_id_and_its_late_reply_drops() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_stage_fails_the_request_in_flight_and_every_later_one() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut clients = NexarClient::bootstrap_local(2, cpu_adapter())
         .await
         .unwrap();

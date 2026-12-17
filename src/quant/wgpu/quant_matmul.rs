@@ -188,6 +188,10 @@ impl QuantMatmulOps<WgpuRuntime> for WgpuClient {
                 shader_gen::generate_quant_matmul_q4_0_shader(),
                 "quant_matmul_q4_0",
             ),
+            QuantFormat::Q5_0 => (
+                shader_gen::generate_quant_matmul_q5_0_shader(),
+                "quant_matmul_q5_0",
+            ),
             QuantFormat::Q8_0 => (
                 shader_gen::generate_quant_matmul_q8_0_shader(),
                 "quant_matmul_q8_0",
@@ -195,6 +199,10 @@ impl QuantMatmulOps<WgpuRuntime> for WgpuClient {
             QuantFormat::Q4K => (
                 shader_gen::generate_quant_matmul_q4_k_shader(),
                 "quant_matmul_q4_k",
+            ),
+            QuantFormat::Q5K => (
+                shader_gen::generate_quant_matmul_q5_k_shader(),
+                "quant_matmul_q5_k",
             ),
             QuantFormat::Q6K => (
                 shader_gen::generate_quant_matmul_q6_k_shader(),
@@ -294,5 +302,126 @@ impl QuantMatmulOps<WgpuRuntime> for WgpuClient {
         let up = self.quant_matmul(activation, up_weight)?;
         use numr::ops::ActivationOps;
         self.silu_mul(&gate, &up).map_err(Error::Numr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::DequantOps;
+    use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
+    use numr::runtime::wgpu::WgpuDevice;
+
+    const D_BITS: [u16; 3] = [0x3C00, 0x3800, 0x4000];
+    const M_BITS: [u16; 3] = [0x3400, 0x3C00, 0x3800];
+
+    fn payload(i: usize, b: usize) -> u8 {
+        ((i as u32)
+            .wrapping_mul(31)
+            .wrapping_add(b as u32 * 97)
+            .wrapping_add(11)
+            & 0xFF) as u8
+    }
+
+    fn q5_0_fixture(blocks: usize) -> Vec<u8> {
+        let mut data = vec![0u8; blocks * 22];
+        for (b, blk) in data.as_chunks_mut::<22>().0.iter_mut().enumerate() {
+            blk[0..2].copy_from_slice(&D_BITS[b % 3].to_le_bytes());
+            let qh: u32 = 0xA5C3_691Eu32.rotate_left((b as u32) * 7);
+            blk[2..6].copy_from_slice(&qh.to_le_bytes());
+            for j in 0..16 {
+                let low = ((j * 3 + b + 1) % 16) as u8;
+                let high = ((15 - j + b * 5) % 16) as u8;
+                blk[6 + j] = low | (high << 4);
+            }
+        }
+        data
+    }
+
+    fn q5k_fixture(blocks: usize) -> Vec<u8> {
+        let mut data = vec![0u8; blocks * 176];
+        for (b, blk) in data.as_chunks_mut::<176>().0.iter_mut().enumerate() {
+            blk[0..2].copy_from_slice(&D_BITS[b % 3].to_le_bytes());
+            blk[2..4].copy_from_slice(&M_BITS[b % 3].to_le_bytes());
+            for i in 0..12 {
+                blk[4 + i] = payload(i, b);
+            }
+            for i in 0..32 {
+                blk[16 + i] = payload(i + 12, b);
+            }
+            for i in 0..128 {
+                blk[48 + i] = payload(i + 44, b);
+            }
+        }
+        data
+    }
+
+    fn assert_matmul_parity(format: QuantFormat, bytes: &[u8], m: usize, n: usize, k: usize) {
+        let wgpu_device = WgpuDevice::new(0);
+        let Ok(wgpu_client) = WgpuClient::new(wgpu_device.clone()) else {
+            return;
+        };
+
+        let mut act: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.173).sin() * 0.5)
+            .collect();
+        act[7] = 300.0;
+
+        let cpu_device = CpuDevice::new();
+        let cpu_client = CpuClient::new(cpu_device.clone());
+        let cpu_w = QuantTensor::<CpuRuntime>::from_bytes(bytes, format, &[n, k], &cpu_device)
+            .expect("cpu weight");
+        let weight = cpu_client
+            .dequantize(&cpu_w, DType::F32)
+            .expect("cpu dequantize")
+            .to_vec::<f32>();
+
+        let reference: Vec<f32> = (0..m * n)
+            .map(|i| {
+                let (row, col) = (i / n, i % n);
+                (0..k)
+                    .map(|j| f64::from(act[row * k + j]) * f64::from(weight[col * k + j]))
+                    .sum::<f64>() as f32
+            })
+            .collect();
+
+        let gpu_w = QuantTensor::<WgpuRuntime>::from_bytes(bytes, format, &[n, k], &wgpu_device)
+            .expect("wgpu weight");
+        let gpu_x = Tensor::<WgpuRuntime>::from_slice(&act, &[m, k], &wgpu_device).expect("wgpu x");
+        let gpu = wgpu_client
+            .quant_matmul(&gpu_x, &gpu_w)
+            .expect("wgpu quant_matmul")
+            .to_vec::<f32>();
+
+        assert_eq!(gpu.len(), m * n);
+        let peak = reference.iter().fold(0f32, |p, v| p.max(v.abs())).max(1e-6);
+        let worst = reference
+            .iter()
+            .zip(&gpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            worst <= 1e-4 * peak,
+            "{format} m={m}: wgpu quant_matmul max error {worst} exceeds 1e-4 * {peak}"
+        );
+    }
+
+    #[test]
+    fn test_wgpu_quant_matmul_q5_0_parity() {
+        // k = 96 (3 blocks/row) with n = 7 exercises both even and odd block alignments across rows.
+        let (n, k) = (7, 96);
+        let bytes = q5_0_fixture(n * k / 32);
+        for m in [1, 5, 19] {
+            assert_matmul_parity(QuantFormat::Q5_0, &bytes, m, n, k);
+        }
+    }
+
+    #[test]
+    fn test_wgpu_quant_matmul_q5_k_parity() {
+        let (n, k) = (7, 512);
+        let bytes = q5k_fixture(n * k / 256);
+        for m in [1, 5, 19] {
+            assert_matmul_parity(QuantFormat::Q5K, &bytes, m, n, k);
+        }
     }
 }

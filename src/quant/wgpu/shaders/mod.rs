@@ -7,4 +7,6 @@ pub mod k_quants;
 pub mod nf4;
 pub mod quant_matmul;
 
-pub use helpers::{common_helpers, read_f16_inline, read_i8_inline, read_u8_inline};
+pub use helpers::{
+    common_helpers, read_f16_inline, read_i8_inline, read_u8_inline, read_u32_unaligned_inline,
+};

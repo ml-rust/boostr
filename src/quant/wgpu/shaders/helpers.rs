@@ -68,3 +68,47 @@ pub fn read_f16_inline(buf_name: &str, byte_idx_expr: &str) -> String {
         idx = byte_idx_expr
     )
 }
+
+/// Generate inline WGSL expression to read a little-endian u32 from a u32 storage buffer
+/// at an arbitrary (possibly unaligned) byte offset.
+///
+/// Reads four bytes via `read_u8_inline` so every alignment (`% 4` in `0..=3`) is valid
+/// without shifting by 32 or reading past the word containing `byte_idx_expr + 3u`.
+pub fn read_u32_unaligned_inline(buf_name: &str, byte_idx_expr: &str) -> String {
+    let b0 = read_u8_inline(buf_name, &format!("({byte_idx_expr})"));
+    let b1 = read_u8_inline(buf_name, &format!("(({byte_idx_expr}) + 1u)"));
+    let b2 = read_u8_inline(buf_name, &format!("(({byte_idx_expr}) + 2u)"));
+    let b3 = read_u8_inline(buf_name, &format!("(({byte_idx_expr}) + 3u)"));
+    format!("({b0} | ({b1} << 8u) | ({b2} << 16u) | ({b3} << 24u))")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_read_u32_unaligned_inline_valid_wgsl() {
+        let expr = read_u32_unaligned_inline("buf", "off");
+        let wgsl = format!(
+            r#"
+@group(0) @binding(0) var<storage, read_write> buf: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let off = gid.x * 22u + 2u;
+    out[gid.x] = {expr};
+}}
+"#
+        );
+        let module = wgpu::naga::front::wgsl::parse_str(&wgsl)
+            .expect("read_u32_unaligned_inline must parse as valid WGSL");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        );
+        validator
+            .validate(&module)
+            .expect("read_u32_unaligned_inline shader must pass Naga validation");
+    }
+}

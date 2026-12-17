@@ -93,8 +93,10 @@ impl DequantOps<WgpuRuntime> for WgpuClient {
 
         let (shader_source, entry_point) = match qt.format() {
             QuantFormat::Q4_0 => (shader_gen::generate_dequant_q4_0_shader(), "dequant_q4_0"),
+            QuantFormat::Q5_0 => (shader_gen::generate_dequant_q5_0_shader(), "dequant_q5_0"),
             QuantFormat::Q8_0 => (shader_gen::generate_dequant_q8_0_shader(), "dequant_q8_0"),
             QuantFormat::Q4K => (shader_gen::generate_dequant_q4_k_shader(), "dequant_q4_k"),
+            QuantFormat::Q5K => (shader_gen::generate_dequant_q5_k_shader(), "dequant_q5_k"),
             QuantFormat::Q6K => (shader_gen::generate_dequant_q6_k_shader(), "dequant_q6_k"),
             // IQ/TQ formats currently lack WebGPU shaders
             QuantFormat::IQ4NL
@@ -189,5 +191,104 @@ impl DequantOps<WgpuRuntime> for WgpuClient {
         self.wgpu_queue().submit(std::iter::once(encoder.finish()));
 
         Ok(f32_out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
+    use numr::runtime::wgpu::WgpuDevice;
+
+    const D_BITS: [u16; 3] = [0x3C00, 0x3800, 0x4000];
+    const M_BITS: [u16; 3] = [0x3400, 0x3C00, 0x3800];
+
+    fn payload(i: usize, b: usize) -> u8 {
+        ((i as u32)
+            .wrapping_mul(31)
+            .wrapping_add(b as u32 * 97)
+            .wrapping_add(11)
+            & 0xFF) as u8
+    }
+
+    fn q5_0_fixture(blocks: usize) -> Vec<u8> {
+        let mut data = vec![0u8; blocks * 22];
+        for (b, blk) in data.as_chunks_mut::<22>().0.iter_mut().enumerate() {
+            blk[0..2].copy_from_slice(&D_BITS[b % 3].to_le_bytes());
+            let qh: u32 = 0xA5C3_691Eu32.rotate_left((b as u32) * 7);
+            blk[2..6].copy_from_slice(&qh.to_le_bytes());
+            for j in 0..16 {
+                let low = ((j * 3 + b + 1) % 16) as u8;
+                let high = ((15 - j + b * 5) % 16) as u8;
+                blk[6 + j] = low | (high << 4);
+            }
+        }
+        data
+    }
+
+    fn q5k_fixture(blocks: usize) -> Vec<u8> {
+        let mut data = vec![0u8; blocks * 176];
+        for (b, blk) in data.as_chunks_mut::<176>().0.iter_mut().enumerate() {
+            blk[0..2].copy_from_slice(&D_BITS[b % 3].to_le_bytes());
+            blk[2..4].copy_from_slice(&M_BITS[b % 3].to_le_bytes());
+            for i in 0..12 {
+                blk[4 + i] = payload(i, b);
+            }
+            for i in 0..32 {
+                blk[16 + i] = payload(i + 12, b);
+            }
+            for i in 0..128 {
+                blk[48 + i] = payload(i + 44, b);
+            }
+        }
+        data
+    }
+
+    fn assert_dequant_parity(format: QuantFormat, bytes: &[u8], numel: usize) {
+        let wgpu_device = WgpuDevice::new(0);
+        let Ok(wgpu_client) = WgpuClient::new(wgpu_device.clone()) else {
+            return;
+        };
+
+        let cpu_device = CpuDevice::new();
+        let cpu_client = CpuClient::new(cpu_device.clone());
+        let cpu_qt = QuantTensor::<CpuRuntime>::from_bytes(bytes, format, &[numel], &cpu_device)
+            .expect("cpu QuantTensor");
+        let cpu = cpu_client
+            .dequantize(&cpu_qt, DType::F32)
+            .expect("cpu dequantize")
+            .to_vec::<f32>();
+
+        let wgpu_qt = QuantTensor::<WgpuRuntime>::from_bytes(bytes, format, &[numel], &wgpu_device)
+            .expect("wgpu QuantTensor");
+        let gpu = wgpu_client
+            .dequantize(&wgpu_qt, DType::F32)
+            .expect("wgpu dequantize")
+            .to_vec::<f32>();
+
+        assert_eq!(gpu.len(), cpu.len());
+        for (i, (a, b)) in cpu.iter().zip(&gpu).enumerate() {
+            let tol = 1e-6 * (1.0 + a.abs().max(b.abs()));
+            assert!(
+                (*a - *b).abs() <= tol,
+                "{format} elem {i}: cpu={a} wgpu={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wgpu_dequant_q5_0_multi_block_parity() {
+        // Test both odd (3) and even (4) block counts so even and odd block alignments are covered.
+        for blocks in [3, 4] {
+            let bytes = q5_0_fixture(blocks);
+            assert_dequant_parity(QuantFormat::Q5_0, &bytes, blocks * 32);
+        }
+    }
+
+    #[test]
+    fn test_wgpu_dequant_q5_k_multi_block_parity() {
+        let blocks = 3;
+        let bytes = q5k_fixture(blocks);
+        assert_dequant_parity(QuantFormat::Q5K, &bytes, blocks * 256);
     }
 }

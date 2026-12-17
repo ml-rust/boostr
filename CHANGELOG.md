@@ -11,6 +11,30 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.13.0] - 2026-12-17
+
+### Breaking
+
+- `DecoderLayerCache` fields are now private; call `reset`, `self_len`, `self_k`, `self_v`, `cross_k`, or `cross_v` instead.
+- Whisper inference methods now require `QuantMatmulOps`, `DequantOps`, and `TypeConversionOps` on the client, and cached decode methods also require `KvCacheOps`; use the new `WhisperClient` trait alias for generic callers.
+- `WhisperModel::from_checkpoint_with_dtype` now rejects target dtypes that the runtime cannot compute, such as `DType::F16` on `WgpuRuntime`.
+
+### Added
+
+- `WhisperModel::from_gguf` and `WhisperModel::from_gguf_with_config` load quantized GGUF Whisper checkpoints across `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, and `Q6_K` using `MaybeQuantLinear`, `MaybeQuantEmbedding`, and an aliased quantized logits head.
+- `MelFrontend` caches the Hann window, sparse `f64` mel filterbank, and CPU client across utterances, and `compute_mel_spectrogram_with` shares a bounded frontend cache automatically.
+- `DecoderCache::reset` and `WhisperModel::new_cache` reuse pre-allocated KV-cache buffers across utterances with in-place updates instead of per-token reallocations.
+- WebGPU quantization kernels now support `Q5_0` and `Q5_K` for both dequantization and quantized matmul.
+- GGUF tensor name mapping now translates Whisper encoder and decoder tensor names to HuggingFace layout.
+
+### Fixed
+
+- `WgpuClient::kv_cache_update` now checks tensor rank, shape compatibility, bounds, contiguity, and storage offset before dispatch.
+- Whisper greedy token selection now handles `I32` argmax outputs on `WgpuRuntime` alongside `I64` outputs on CPU and CUDA.
+- `MelFrontend` now rejects non-finite `fmin` and `fmax` values instead of accepting `NaN`.
+
+---
+
 ## [0.12.0] - 2026-11-29
 
 ### Breaking

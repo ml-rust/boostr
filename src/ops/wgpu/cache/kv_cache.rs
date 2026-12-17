@@ -60,13 +60,99 @@ impl KvCacheOps<WgpuRuntime> for WgpuClient {
         validate_f32(new_v, "kv_cache_update")?;
 
         let k_shape = k_cache.shape();
+        let v_shape = v_cache.shape();
         let new_k_shape = new_k.shape();
+        let new_v_shape = new_v.shape();
+
+        if k_shape.len() != 4
+            || v_shape.len() != 4
+            || new_k_shape.len() != 4
+            || new_v_shape.len() != 4
+        {
+            return Err(Error::InvalidArgument {
+                arg: "shape",
+                reason: "expected 4D [B, H, S, D] tensors".into(),
+            });
+        }
+
+        if v_shape != k_shape {
+            return Err(Error::InvalidArgument {
+                arg: "shape",
+                reason: format!(
+                    "v_cache shape {v_shape:?} does not match k_cache shape {k_shape:?}"
+                ),
+            });
+        }
+        if new_v_shape != new_k_shape {
+            return Err(Error::InvalidArgument {
+                arg: "shape",
+                reason: format!(
+                    "new_v shape {new_v_shape:?} does not match new_k shape {new_k_shape:?}"
+                ),
+            });
+        }
 
         let batch_size = k_shape[0];
         let num_heads = k_shape[1];
         let max_seq_len = k_shape[2];
         let head_dim = k_shape[3];
         let new_len = new_k_shape[2];
+
+        if new_k_shape[0] != batch_size || new_k_shape[1] != num_heads || new_k_shape[3] != head_dim
+        {
+            return Err(Error::InvalidArgument {
+                arg: "shape",
+                reason: format!(
+                    "new_k shape [{},{},{},{}] is incompatible with cache shape [{},{},{},{}]",
+                    new_k_shape[0],
+                    new_k_shape[1],
+                    new_len,
+                    new_k_shape[3],
+                    batch_size,
+                    num_heads,
+                    max_seq_len,
+                    head_dim,
+                ),
+            });
+        }
+
+        let end_pos = position
+            .checked_add(new_len)
+            .ok_or_else(|| Error::InvalidArgument {
+                arg: "position",
+                reason: format!("position {position} + new_len {new_len} overflows usize"),
+            })?;
+        if end_pos > max_seq_len {
+            return Err(Error::InvalidArgument {
+                arg: "position",
+                reason: format!(
+                    "position {position} + new_len {new_len} > max_seq_len {max_seq_len}"
+                ),
+            });
+        }
+
+        for (name, t) in [
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("new_k", new_k),
+            ("new_v", new_v),
+        ] {
+            if !t.is_contiguous() || t.offset() != 0 {
+                return Err(Error::InvalidArgument {
+                    arg: name,
+                    reason: format!(
+                        "kv_cache_update requires contiguous zero-offset tensors (got contiguous={}, offset={})",
+                        t.is_contiguous(),
+                        t.offset(),
+                    ),
+                });
+            }
+        }
+
+        let total_elems_usize = batch_size * num_heads * new_len * head_dim;
+        if total_elems_usize == 0 {
+            return Ok(());
+        }
 
         let k_buf = get_buffer(k_cache.storage().ptr()).ok_or_else(|| Error::KernelError {
             reason: "k_cache buffer not found".into(),

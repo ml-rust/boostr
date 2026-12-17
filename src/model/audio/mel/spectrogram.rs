@@ -5,16 +5,307 @@
 //! inline tests pin the parts that can be checked in isolation: the two mel
 //! scales, the filterbank shape, and the framing arithmetic.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::sync::{Arc, OnceLock, RwLock};
 
-use super::filterbank::mel_filterbank;
+use super::filterbank::{MelNorm, SparseMelFilter, sparse_mel_filterbank};
 use super::options::{LogSpec, MelOptions};
+use super::scale::MelScale;
 use crate::error::{Error, Result};
 use numr::algorithm::fft::{FftAlgorithms, FftNormalization};
 use numr::dtype::Complex64;
-use numr::ops::{PadMode, ShapeOps};
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 use numr::tensor::Tensor;
+
+/// Maximum number of cached [`MelFrontend`] instances kept by
+/// [`compute_mel_spectrogram_with`].
+const MAX_CACHED_FRONTENDS: usize = 32;
+
+static FRONTEND_CACHE: OnceLock<RwLock<HashMap<MelCacheKey, Arc<MelFrontend>>>> = OnceLock::new();
+
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MelCacheKey {
+    sample_rate: usize,
+    n_fft: usize,
+    hop_length: usize,
+    win_length: usize,
+    num_mel_bins: usize,
+    fmin_bits: u32,
+    fmax_bits: Option<u32>,
+    mel_scale: u8,
+    normalize: MelNorm,
+    log: LogSpec,
+    center: bool,
+    pad_to_samples: Option<usize>,
+}
+
+impl MelCacheKey {
+    fn from_opts(sample_rate: usize, opts: &MelOptions) -> Self {
+        let mel_scale = match opts.mel_scale {
+            MelScale::Htk => 0,
+            MelScale::Slaney => 1,
+        };
+        Self {
+            sample_rate,
+            n_fft: opts.n_fft,
+            hop_length: opts.hop_length,
+            win_length: opts.win_length,
+            num_mel_bins: opts.num_mel_bins,
+            fmin_bits: canonical_f32_bits(opts.fmin),
+            fmax_bits: opts.fmax.map(canonical_f32_bits),
+            mel_scale,
+            normalize: opts.normalize,
+            log: opts.log,
+            center: opts.center,
+            pad_to_samples: opts.pad_to_samples,
+        }
+    }
+}
+
+/// Reusable CPU mel spectrogram frontend.
+///
+/// Precomputes and caches the periodic Hann window, sparse-trimmed `f64`
+/// triangular mel filterbank, and `CpuDevice`/`CpuClient` handle so repeated
+/// calls skip filterbank construction and client initialization.
+pub struct MelFrontend {
+    opts: MelOptions,
+    sample_rate: usize,
+    hann: Vec<f32>,
+    filterbank: Vec<SparseMelFilter>,
+    device: CpuDevice,
+    client: CpuClient,
+}
+
+impl MelFrontend {
+    /// Validate `opts` and `sample_rate`, then precompute the Hann window and
+    /// sparse mel filterbank.
+    pub fn new(sample_rate: usize, opts: MelOptions) -> Result<Self> {
+        if opts.n_fft == 0 || opts.hop_length == 0 || opts.win_length == 0 {
+            return Err(Error::InvalidArgument {
+                arg: "opts",
+                reason: format!(
+                    "n_fft ({}), hop_length ({}) and win_length ({}) must all be non-zero",
+                    opts.n_fft, opts.hop_length, opts.win_length
+                ),
+            });
+        }
+        if opts.win_length > opts.n_fft {
+            return Err(Error::InvalidArgument {
+                arg: "opts.win_length",
+                reason: format!(
+                    "win_length ({}) must be <= n_fft ({})",
+                    opts.win_length, opts.n_fft
+                ),
+            });
+        }
+        if opts.num_mel_bins == 0 {
+            return Err(Error::InvalidArgument {
+                arg: "opts.num_mel_bins",
+                reason: "must be non-zero".to_string(),
+            });
+        }
+        if sample_rate == 0 {
+            return Err(Error::InvalidArgument {
+                arg: "sample_rate",
+                reason: "must be non-zero".to_string(),
+            });
+        }
+        if !opts.fmin.is_finite() {
+            return Err(Error::InvalidArgument {
+                arg: "opts.fmin",
+                reason: format!("fmin ({}) must be finite", opts.fmin),
+            });
+        }
+        let nyquist = sample_rate as f32 / 2.0;
+        if let Some(explicit_fmax) = opts.fmax {
+            if !explicit_fmax.is_finite() {
+                return Err(Error::InvalidArgument {
+                    arg: "opts.fmax",
+                    reason: format!("fmax ({explicit_fmax}) must be finite"),
+                });
+            }
+            if explicit_fmax > nyquist {
+                return Err(Error::InvalidArgument {
+                    arg: "opts.fmax",
+                    reason: format!(
+                        "fmax ({explicit_fmax}) must not exceed the Nyquist frequency ({nyquist}) for sample_rate {sample_rate}"
+                    ),
+                });
+            }
+        }
+        let fmax = opts.fmax.unwrap_or(nyquist);
+        if opts.fmin >= fmax {
+            return Err(Error::InvalidArgument {
+                arg: "opts.fmin",
+                reason: format!("fmin ({}) must be less than fmax ({fmax})", opts.fmin),
+            });
+        }
+
+        let win = opts.win_length;
+        let hann: Vec<f32> = (0..win)
+            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / win as f32).cos()))
+            .collect();
+
+        let filterbank = sparse_mel_filterbank(
+            opts.num_mel_bins,
+            opts.n_fft,
+            sample_rate as f64,
+            opts.fmin as f64,
+            fmax as f64,
+            opts.mel_scale,
+            opts.normalize,
+        );
+
+        let device = CpuDevice::new();
+        let client = CpuClient::new(device.clone());
+
+        Ok(Self {
+            opts,
+            sample_rate,
+            hann,
+            filterbank,
+            device,
+            client,
+        })
+    }
+
+    /// The validated [`MelOptions`] used by this frontend.
+    pub fn options(&self) -> &MelOptions {
+        &self.opts
+    }
+
+    /// The audio sample rate in Hz used by this frontend.
+    pub fn sample_rate(&self) -> usize {
+        self.sample_rate
+    }
+
+    /// Compute a log-mel spectrogram from raw mono PCM samples.
+    ///
+    /// Returns a `Vec<f32>` in `[num_mel_bins, num_frames]` row-major layout.
+    pub fn compute(&self, samples: &[f32]) -> Result<Vec<f32>> {
+        let num_mel_bins = self.opts.num_mel_bins;
+        let n_fft = self.opts.n_fft;
+        let hop = self.opts.hop_length;
+        let win = self.opts.win_length;
+
+        // 1. Pad or trim to a fixed length. Whisper's 30 s window: shorter clips
+        //    are zero-filled, longer ones truncated, so every output has the same
+        //    frame count.
+        let fixed: Cow<'_, [f32]> = match self.opts.pad_to_samples {
+            Some(target) => {
+                let mut v = vec![0.0f32; target];
+                let n = samples.len().min(target);
+                v[..n].copy_from_slice(&samples[..n]);
+                Cow::Owned(v)
+            }
+            None => Cow::Borrowed(samples),
+        };
+
+        // 2. Reflect-pad both ends by n_fft / 2, PyTorch `center=True` semantics.
+        let signal: Cow<'_, [f32]> = if self.opts.center && n_fft / 2 > 0 {
+            Cow::Owned(reflect_pad_1d(&fixed, n_fft / 2)?)
+        } else {
+            fixed
+        };
+
+        // 3. Frame count. Centering produces one frame past the reference's
+        //    output (3001 vs 3000 for Whisper); the reference drops the last.
+        let mut num_frames = if signal.len() >= n_fft {
+            (signal.len() - n_fft) / hop + 1
+        } else {
+            0
+        };
+        if self.opts.center {
+            num_frames = num_frames.saturating_sub(1);
+        }
+
+        let num_fft_bins = n_fft / 2 + 1;
+
+        let mut output = vec![0.0f32; num_mel_bins * num_frames];
+        if num_frames == 0 {
+            return Ok(output);
+        }
+
+        // 4. Window ALL frames into one `[num_frames, n_fft]` buffer so the FFT
+        //    below runs as a single batched call instead of one call per frame.
+        let mut windowed = vec![0.0f32; num_frames * n_fft];
+        for (frame_idx, buf) in windowed.chunks_mut(n_fft).enumerate() {
+            let start = frame_idx * hop;
+            for n in 0..win {
+                let sample = signal.get(start + n).copied().unwrap_or(0.0);
+                buf[n] = sample * self.hann[n];
+            }
+        }
+
+        // 5. Batched real FFT → power spectrum, `[num_frames, num_fft_bins]`.
+        let power =
+            power_spectra_with_client(&self.device, &self.client, &windowed, num_frames, n_fft)?;
+
+        // 6 + 7. Sparse mel projection (bit-exact f64) then log compression.
+        let floor = 1e-10f64;
+        for (frame_idx, frame_power) in power.chunks(num_fft_bins).take(num_frames).enumerate() {
+            for (m, filter) in self.filterbank.iter().enumerate() {
+                let mut energy = 0.0f64;
+                let slice = &frame_power[filter.k_start..filter.k_start + filter.weights.len()];
+                for (&w, &p) in filter.weights.iter().zip(slice.iter()) {
+                    energy += w * p as f64;
+                }
+                let compressed = match self.opts.log {
+                    LogSpec::Natural => energy.max(floor).ln(),
+                    LogSpec::Whisper => energy.max(floor).log10(),
+                };
+                output[m * num_frames + frame_idx] = compressed as f32;
+            }
+        }
+
+        if self.opts.log == LogSpec::Whisper {
+            // ONE maximum over every bin and every frame — a per-frame maximum
+            // would renormalize silence up to the level of speech.
+            let global_max = output.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let clamp_floor = global_max - 8.0;
+            for v in output.iter_mut() {
+                *v = (v.max(clamp_floor) + 4.0) / 4.0;
+            }
+        }
+
+        Ok(output)
+    }
+}
+
+/// Reflect-pad a 1D slice by `pad` samples on both ends (PyTorch `mode="reflect"`
+/// / `center=True` semantics: boundary elements are not repeated).
+fn reflect_pad_1d(signal: &[f32], pad: usize) -> Result<Vec<f32>> {
+    if signal.len() <= pad {
+        return Err(Error::InvalidArgument {
+            arg: "samples",
+            reason: format!(
+                "centered framing needs more than n_fft/2 ({pad}) samples, got {}",
+                signal.len()
+            ),
+        });
+    }
+    let mut out = Vec::with_capacity(signal.len() + 2 * pad);
+    for i in (1..=pad).rev() {
+        out.push(signal[i]);
+    }
+    out.extend_from_slice(signal);
+    let last = signal.len() - 1;
+    for i in 1..=pad {
+        out.push(signal[last - i]);
+    }
+    Ok(out)
+}
 
 /// Compute a log-mel spectrogram from raw audio samples.
 ///
@@ -49,175 +340,27 @@ pub fn compute_mel_spectrogram_with(
     sample_rate: usize,
     opts: &MelOptions,
 ) -> Result<Vec<f32>> {
-    if opts.n_fft == 0 || opts.hop_length == 0 || opts.win_length == 0 {
-        return Err(Error::InvalidArgument {
-            arg: "opts",
-            reason: format!(
-                "n_fft ({}), hop_length ({}) and win_length ({}) must all be non-zero",
-                opts.n_fft, opts.hop_length, opts.win_length
-            ),
-        });
-    }
-    if opts.win_length > opts.n_fft {
-        return Err(Error::InvalidArgument {
-            arg: "opts.win_length",
-            reason: format!(
-                "win_length ({}) must be <= n_fft ({})",
-                opts.win_length, opts.n_fft
-            ),
-        });
-    }
-    if opts.num_mel_bins == 0 {
-        return Err(Error::InvalidArgument {
-            arg: "opts.num_mel_bins",
-            reason: "must be non-zero".to_string(),
-        });
-    }
-    if sample_rate == 0 {
-        return Err(Error::InvalidArgument {
-            arg: "sample_rate",
-            reason: "must be non-zero".to_string(),
-        });
-    }
-    let nyquist = sample_rate as f32 / 2.0;
-    if let Some(explicit_fmax) = opts.fmax
-        && explicit_fmax > nyquist
-    {
-        return Err(Error::InvalidArgument {
-            arg: "opts.fmax",
-            reason: format!(
-                "fmax ({explicit_fmax}) must not exceed the Nyquist frequency ({nyquist}) for sample_rate {sample_rate}"
-            ),
-        });
-    }
-    let fmax = opts.fmax.unwrap_or(nyquist);
-    if opts.fmin >= fmax {
-        return Err(Error::InvalidArgument {
-            arg: "opts.fmin",
-            reason: format!("fmin ({}) must be less than fmax ({fmax})", opts.fmin),
-        });
-    }
+    let key = MelCacheKey::from_opts(sample_rate, opts);
+    let cache = FRONTEND_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
 
-    let num_mel_bins = opts.num_mel_bins;
-    let n_fft = opts.n_fft;
-    let hop = opts.hop_length;
-    let win = opts.win_length;
-
-    // 1. Pad or trim to a fixed length. Whisper's 30 s window: shorter clips
-    //    are zero-filled, longer ones truncated, so every output has the same
-    //    frame count.
-    let signal: Vec<f32> = match opts.pad_to_samples {
-        Some(target) => {
-            let mut v = vec![0.0f32; target];
-            let n = samples.len().min(target);
-            v[..n].copy_from_slice(&samples[..n]);
-            v
-        }
-        None => samples.to_vec(),
+    let cached = {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(&key).cloned()
     };
 
-    // 2. Reflect-pad both ends by n_fft / 2, PyTorch `center=True` semantics.
-    let signal = if opts.center && n_fft / 2 > 0 {
-        let pad = n_fft / 2;
-        if signal.len() <= pad {
-            return Err(Error::InvalidArgument {
-                arg: "samples",
-                reason: format!(
-                    "centered framing needs more than n_fft/2 ({pad}) samples, got {}",
-                    signal.len()
-                ),
-            });
-        }
-        let device = CpuDevice::new();
-        let client = CpuClient::new(device.clone());
-        let as_tensor = Tensor::<CpuRuntime>::from_slice(&signal, &[1, 1, signal.len()], &device)
-            .map_err(Error::Numr)?;
-        client
-            .pad_mode(&as_tensor, &[pad, pad], PadMode::Reflect)
-            .map_err(Error::Numr)?
-            .to_vec()
-    } else {
-        signal
-    };
-
-    // 3. Frame count. Centering produces one frame past the reference's
-    //    output (3001 vs 3000 for Whisper); the reference drops the last.
-    let mut num_frames = if signal.len() >= n_fft {
-        (signal.len() - n_fft) / hop + 1
-    } else {
-        0
-    };
-    if opts.center {
-        num_frames = num_frames.saturating_sub(1);
-    }
-
-    let num_fft_bins = n_fft / 2 + 1;
-
-    let mut output = vec![0.0f32; num_mel_bins * num_frames];
-    if num_frames == 0 {
-        // Nothing to window or FFT — also sidesteps a zero-batch shape into
-        // numr's rfft, which is not exercised elsewhere in this crate. The
-        // filterbank isn't needed either, so it's never built.
-        return Ok(output);
-    }
-
-    let filterbank = mel_filterbank(
-        num_mel_bins,
-        n_fft,
-        sample_rate as f64,
-        opts.fmin as f64,
-        fmax as f64,
-        opts.mel_scale,
-        opts.normalize,
-    );
-
-    // 4. Periodic Hann over `win` samples, zero-padded out to `n_fft`.
-    let hann: Vec<f32> = (0..win)
-        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / win as f32).cos()))
-        .collect();
-
-    // Window ALL frames into one `[num_frames, n_fft]` buffer so the FFT below
-    // runs as a single batched call instead of one call per frame.
-    let mut windowed = vec![0.0f32; num_frames * n_fft];
-    for (frame_idx, buf) in windowed.chunks_mut(n_fft).enumerate() {
-        let start = frame_idx * hop;
-        for n in 0..win {
-            let sample = signal.get(start + n).copied().unwrap_or(0.0);
-            buf[n] = sample * hann[n];
-        }
-    }
-
-    // 5. Batched real FFT → power spectrum, `[num_frames, num_fft_bins]`.
-    //    numr owns the FFT (boostr does not reimplement it).
-    let power = power_spectra(&windowed, num_frames, n_fft)?;
-
-    // 6 + 7. Mel projection then log compression.
-    let floor = 1e-10f64;
-    for (frame_idx, frame_power) in power.chunks(num_fft_bins).take(num_frames).enumerate() {
-        for m in 0..num_mel_bins {
-            let mut energy = 0.0f64;
-            for k in 0..num_fft_bins {
-                energy += filterbank[m * num_fft_bins + k] * frame_power[k] as f64;
+    let frontend = match cached {
+        Some(f) => f,
+        None => {
+            let created = Arc::new(MelFrontend::new(sample_rate, opts.clone())?);
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_CACHED_FRONTENDS && !guard.contains_key(&key) {
+                guard.clear();
             }
-            let compressed = match opts.log {
-                LogSpec::Natural => energy.max(floor).ln(),
-                LogSpec::Whisper => energy.max(floor).log10(),
-            };
-            output[m * num_frames + frame_idx] = compressed as f32;
+            Arc::clone(guard.entry(key).or_insert_with(|| Arc::clone(&created)))
         }
-    }
+    };
 
-    if opts.log == LogSpec::Whisper {
-        // ONE maximum over every bin and every frame — a per-frame maximum
-        // would renormalize silence up to the level of speech.
-        let global_max = output.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let clamp_floor = global_max - 8.0;
-        for v in output.iter_mut() {
-            *v = (v.max(clamp_floor) + 4.0) / 4.0;
-        }
-    }
-
-    Ok(output)
+    frontend.compute(samples)
 }
 
 /// Batched real FFT over `[num_frames, n_fft]`, returning `|X[k]|^2` as
@@ -231,10 +374,14 @@ pub fn compute_mel_spectrogram_with(
 /// than swallowed: substituting an all-zero spectrum would turn an impossible
 /// error into silently wrong audio features, which is far harder to diagnose
 /// than a returned error.
-fn power_spectra(windowed: &[f32], num_frames: usize, n_fft: usize) -> Result<Vec<f32>> {
-    let device = CpuDevice::new();
-    let client = CpuClient::new(device.clone());
-    let input = Tensor::<CpuRuntime>::from_slice(windowed, &[num_frames, n_fft], &device)
+fn power_spectra_with_client(
+    device: &CpuDevice,
+    client: &CpuClient,
+    windowed: &[f32],
+    num_frames: usize,
+    n_fft: usize,
+) -> Result<Vec<f32>> {
+    let input = Tensor::<CpuRuntime>::from_slice(windowed, &[num_frames, n_fft], device)
         .map_err(Error::Numr)?;
     let spectrum = client
         .rfft(&input, FftNormalization::None)
@@ -243,6 +390,13 @@ fn power_spectra(windowed: &[f32], num_frames: usize, n_fft: usize) -> Result<Ve
         .map_err(Error::Numr)?;
     let bins: Vec<Complex64> = spectrum.to_vec();
     Ok(bins.iter().map(|c| c.re * c.re + c.im * c.im).collect())
+}
+
+#[cfg(test)]
+fn power_spectra(windowed: &[f32], num_frames: usize, n_fft: usize) -> Result<Vec<f32>> {
+    let device = CpuDevice::new();
+    let client = CpuClient::new(device.clone());
+    power_spectra_with_client(&device, &client, windowed, num_frames, n_fft)
 }
 
 #[cfg(test)]
@@ -400,6 +554,140 @@ mod tests {
         for (a, b) in fft.iter().zip(dft.iter()) {
             let denom = b.abs().max(1.0);
             assert!((a - b).abs() / denom < 1e-2, "fft {a} vs dft {b}");
+        }
+    }
+
+    #[test]
+    fn mel_frontend_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<MelFrontend>();
+    }
+
+    #[test]
+    fn rejects_non_finite_fmin_and_fmax() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut opts = MelOptions::new(80);
+            opts.fmin = bad;
+            assert!(
+                MelFrontend::new(16000, opts.clone()).is_err(),
+                "fmin={bad} must be rejected"
+            );
+            assert!(compute_mel_spectrogram_with(&[0.0f32; 800], 16000, &opts).is_err());
+
+            let mut opts_max = MelOptions::new(80);
+            opts_max.fmax = Some(bad);
+            assert!(
+                MelFrontend::new(16000, opts_max.clone()).is_err(),
+                "fmax={bad} must be rejected"
+            );
+            assert!(compute_mel_spectrogram_with(&[0.0f32; 800], 16000, &opts_max).is_err());
+        }
+    }
+
+    #[test]
+    fn cache_key_canonicalizes_negative_zero() {
+        let mut a = MelOptions::new(80);
+        a.fmin = 0.0f32;
+        let mut b = MelOptions::new(80);
+        b.fmin = -0.0f32;
+        assert_eq!(
+            MelCacheKey::from_opts(16000, &a),
+            MelCacheKey::from_opts(16000, &b)
+        );
+    }
+
+    #[test]
+    fn reflect_pad_1d_matches_pytorch_semantics_and_boundaries() {
+        // signal.len() == pad must error; signal.len() == pad + 1 must succeed.
+        assert!(reflect_pad_1d(&[1.0, 2.0], 2).is_err());
+        assert_eq!(
+            reflect_pad_1d(&[1.0, 2.0, 3.0], 2).expect("pad + 1"),
+            vec![3.0, 2.0, 1.0, 2.0, 3.0, 2.0, 1.0]
+        );
+        assert_eq!(
+            reflect_pad_1d(&[10.0, 20.0, 30.0, 40.0], 2).expect("even pad"),
+            vec![30.0, 20.0, 10.0, 20.0, 30.0, 40.0, 30.0, 20.0]
+        );
+    }
+
+    #[test]
+    fn centered_odd_n_fft_and_boundary_lengths() {
+        // Odd n_fft = 25 -> pad = 12.
+        let mut opts = MelOptions::new(16);
+        opts.n_fft = 25;
+        opts.win_length = 25;
+        opts.hop_length = 10;
+        opts.center = true;
+
+        let frontend = MelFrontend::new(16000, opts).expect("valid odd n_fft");
+        // signal.len() == pad (12) -> rejected.
+        assert!(frontend.compute(&[0.1f32; 12]).is_err());
+        // signal.len() == pad + 1 (13) -> padded len = 37, frames = (37-25)/10 + 1 - 1 = 1.
+        let mel = frontend.compute(&[0.1f32; 13]).expect("pad + 1 succeeds");
+        assert_eq!(mel.len(), 16);
+    }
+
+    #[test]
+    fn sparse_filterbank_matches_dense_bit_for_bit() {
+        use super::super::filterbank::mel_filterbank;
+
+        let opts = MelOptions::whisper(80, 16000);
+        let frontend = MelFrontend::new(16000, opts.clone()).expect("frontend");
+        let samples: Vec<f32> = (0..16000)
+            .map(|i| {
+                let t = i as f32 / 16000.0;
+                0.5 * (2.0 * PI * 440.0 * t).sin() + 0.3 * (2.0 * PI * 1760.0 * t).cos()
+            })
+            .collect();
+
+        let sparse_mel = frontend.compute(&samples).expect("sparse mel");
+
+        // Recompute mel projection with dense mel_filterbank to confirm bit-exact parity.
+        let mut fixed = vec![0.0f32; 30 * 16000];
+        fixed[..samples.len()].copy_from_slice(&samples);
+        let signal = reflect_pad_1d(&fixed, opts.n_fft / 2).expect("reflect");
+        let num_frames = (signal.len() - opts.n_fft) / opts.hop_length;
+        let num_fft_bins = opts.n_fft / 2 + 1;
+        let mut windowed = vec![0.0f32; num_frames * opts.n_fft];
+        for (frame_idx, buf) in windowed.chunks_mut(opts.n_fft).enumerate() {
+            let start = frame_idx * opts.hop_length;
+            for n in 0..opts.win_length {
+                buf[n] = signal[start + n] * frontend.hann[n];
+            }
+        }
+        let power = power_spectra(&windowed, num_frames, opts.n_fft).expect("power");
+        let dense_fb = mel_filterbank(
+            opts.num_mel_bins,
+            opts.n_fft,
+            16000.0,
+            opts.fmin as f64,
+            8000.0,
+            opts.mel_scale,
+            opts.normalize,
+        );
+        let mut dense_mel = vec![0.0f32; opts.num_mel_bins * num_frames];
+        for (frame_idx, frame_power) in power.chunks(num_fft_bins).take(num_frames).enumerate() {
+            for m in 0..opts.num_mel_bins {
+                let mut energy = 0.0f64;
+                for k in 0..num_fft_bins {
+                    energy += dense_fb[m * num_fft_bins + k] * frame_power[k] as f64;
+                }
+                dense_mel[m * num_frames + frame_idx] = energy.max(1e-10f64).log10() as f32;
+            }
+        }
+        let global_max = dense_mel.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let clamp_floor = global_max - 8.0;
+        for v in dense_mel.iter_mut() {
+            *v = (v.max(clamp_floor) + 4.0) / 4.0;
+        }
+
+        assert_eq!(sparse_mel.len(), dense_mel.len());
+        for (idx, (&a, &b)) in sparse_mel.iter().zip(dense_mel.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "bit mismatch at index {idx}: sparse={a} vs dense={b}"
+            );
         }
     }
 }

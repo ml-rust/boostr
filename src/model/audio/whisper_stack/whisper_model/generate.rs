@@ -7,6 +7,7 @@ use super::mask::{greedy_pick_last, suppression_mask};
 use super::model::WhisperModel;
 use crate::error::{Error, Result};
 use crate::model::audio::whisper_decoder::CrossAttentionCapture;
+use crate::ops::KvCacheOps;
 use numr::dtype::DType;
 use numr::ops::{
     ActivationOps, BinaryOps, ConditionalOps, MatmulOps, NormalizationOps, ReduceOps, ScalarOps,
@@ -87,7 +88,8 @@ impl<R: Runtime<DType = DType>> WhisperModel<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>,
+            + numr::ops::IndexingOps<R>
+            + KvCacheOps<R>,
         R::Client: TensorOps<R> + ScalarOps<R>,
     {
         self.generate_impl(client, encoder_out, start_tokens, options, None)
@@ -124,7 +126,8 @@ impl<R: Runtime<DType = DType>> WhisperModel<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>,
+            + numr::ops::IndexingOps<R>
+            + KvCacheOps<R>,
         R::Client: TensorOps<R> + ScalarOps<R>,
     {
         let num_layers = self.decoder.num_layers();
@@ -183,7 +186,8 @@ impl<R: Runtime<DType = DType>> WhisperModel<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>,
+            + numr::ops::IndexingOps<R>
+            + KvCacheOps<R>,
         R::Client: TensorOps<R> + ScalarOps<R>,
     {
         let batch = encoder_out.shape()[0];
@@ -199,7 +203,7 @@ impl<R: Runtime<DType = DType>> WhisperModel<R> {
         }
 
         let device = encoder_out.device();
-        let mut cache = self.decoder.new_cache();
+        let mut cache = self.new_cache();
         let mut generated: Vec<u32> = Vec::with_capacity(options.max_new_tokens);
         let mut position: usize = 0;
 
@@ -273,6 +277,7 @@ mod tests {
     use crate::model::audio::whisper_model::test_support::{
         DECODER_LAYERS, HEADS, cpu_setup, tiny_encoder_out, tiny_model,
     };
+    use numr::runtime::cpu::CpuRuntime;
 
     #[test]
     fn generate_with_cross_attentions_tokens_match_plain_generate() {
@@ -376,6 +381,177 @@ mod tests {
         assert!(
             result.is_err(),
             "an out-of-range layer index must be refused"
+        );
+    }
+
+    #[test]
+    fn decoder_cache_reset_clears_cross_kv_across_utterances() {
+        let (client, device) = cpu_setup();
+        let model = tiny_model(&device);
+        let enc_a = tiny_encoder_out(&device, 4, 11);
+        let enc_b = tiny_encoder_out(&device, 6, 77);
+        let ids_a = Tensor::<CpuRuntime>::from_slice(&[1i64, 2, 3], &[1, 3], &device).unwrap();
+        let ids_b = Tensor::<CpuRuntime>::from_slice(&[4i64, 5], &[1, 2], &device).unwrap();
+
+        let mut reused = model.new_cache();
+        let _ = model
+            .decoder
+            .forward_with_cache(&client, &ids_a, &enc_a, 0, &mut reused)
+            .expect("utterance A");
+        assert_eq!(reused.self_len(), 3);
+        assert!(reused.layers[0].cross_k().is_some());
+
+        reused.reset();
+        assert_eq!(reused.self_len(), 0);
+        for layer in &reused.layers {
+            assert_eq!(layer.self_len(), 0);
+            assert!(layer.self_k().is_some(), "self_k buffer should be retained");
+            assert!(
+                layer.cross_k().is_none(),
+                "cross_k must be cleared on reset"
+            );
+            assert!(
+                layer.cross_v().is_none(),
+                "cross_v must be cleared on reset"
+            );
+        }
+
+        let logits_reused = model
+            .decoder
+            .forward_with_cache(&client, &ids_b, &enc_b, 0, &mut reused)
+            .expect("utterance B reused");
+
+        let mut fresh = model.new_cache();
+        let logits_fresh = model
+            .decoder
+            .forward_with_cache(&client, &ids_b, &enc_b, 0, &mut fresh)
+            .expect("utterance B fresh");
+
+        let a = logits_reused.contiguous().unwrap().to_vec::<f32>();
+        let b = logits_fresh.contiguous().unwrap().to_vec::<f32>();
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert!((x - y).abs() < 1e-5, "reset cache leaked state: {x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn decoder_cache_batched_prefill_and_chunked_causal_mask_match_uncached() {
+        use crate::model::audio::whisper_model::test_support::{HIDDEN, VOCAB, fill};
+
+        let (client, device) = cpu_setup();
+        let model = tiny_model(&device);
+        let batch = 2;
+        let src_len = 4;
+        let enc = Tensor::<CpuRuntime>::from_slice(
+            &fill(batch * src_len * HIDDEN, 55),
+            &[batch, src_len, HIDDEN],
+            &device,
+        )
+        .unwrap();
+
+        let full_ids: Vec<i64> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let full_tensor =
+            Tensor::<CpuRuntime>::from_slice(&full_ids, &[batch, 5], &device).unwrap();
+        let uncached = model
+            .decoder
+            .forward_inference(&client, &full_tensor, &enc, 0)
+            .expect("uncached B=2 T=5");
+
+        // Chunk 1: prefill [B=2, T=3] at offset 0.
+        let c1_ids: Vec<i64> = vec![1, 2, 3, 6, 7, 8];
+        let c1 = Tensor::<CpuRuntime>::from_slice(&c1_ids, &[batch, 3], &device).unwrap();
+        // Chunk 2: multi-token continuation [B=2, T=2] at offset 3 (exercises rectangular causal mask).
+        let c2_ids: Vec<i64> = vec![4, 5, 9, 10];
+        let c2 = Tensor::<CpuRuntime>::from_slice(&c2_ids, &[batch, 2], &device).unwrap();
+
+        let mut cache = model.new_cache();
+        let out1 = model
+            .decoder
+            .forward_with_cache(&client, &c1, &enc, 0, &mut cache)
+            .expect("cached chunk 1");
+        assert_eq!(cache.self_len(), 3);
+        let out2 = model
+            .decoder
+            .forward_with_cache(&client, &c2, &enc, 3, &mut cache)
+            .expect("cached chunk 2");
+        assert_eq!(cache.self_len(), 5);
+
+        let uncached_v = uncached.contiguous().unwrap().to_vec::<f32>();
+        let out1_v = out1.contiguous().unwrap().to_vec::<f32>();
+        let out2_v = out2.contiguous().unwrap().to_vec::<f32>();
+
+        for b in 0..batch {
+            for t in 0..3 {
+                let u_off = (b * 5 + t) * VOCAB;
+                let c_off = (b * 3 + t) * VOCAB;
+                for v in 0..VOCAB {
+                    let diff = (uncached_v[u_off + v] - out1_v[c_off + v]).abs();
+                    assert!(
+                        diff < 1e-5,
+                        "chunk1 mismatch b={b} t={t} v={v}: diff={diff}"
+                    );
+                }
+            }
+            for t in 0..2 {
+                let u_off = (b * 5 + 3 + t) * VOCAB;
+                let c_off = (b * 2 + t) * VOCAB;
+                for v in 0..VOCAB {
+                    let diff = (uncached_v[u_off + v] - out2_v[c_off + v]).abs();
+                    assert!(
+                        diff < 1e-5,
+                        "chunk2 mismatch b={b} t={t} v={v}: diff={diff}"
+                    );
+                }
+            }
+        }
+
+        // Changing batch size after reset() reallocates buffers cleanly.
+        cache.reset();
+        let enc1 = tiny_encoder_out(&device, src_len, 19);
+        let ids1 = Tensor::<CpuRuntime>::from_slice(&[2i64, 3], &[1, 2], &device).unwrap();
+        let out_b1 = model
+            .decoder
+            .forward_with_cache(&client, &ids1, &enc1, 0, &mut cache)
+            .expect("batch=1 after reset");
+        assert_eq!(out_b1.shape(), &[1, 2, VOCAB]);
+        assert_eq!(cache.self_len(), 2);
+    }
+
+    #[test]
+    fn cached_generate_matches_uncached_greedy_decode() {
+        let (client, device) = cpu_setup();
+        let model = tiny_model(&device);
+        let encoder_out = tiny_encoder_out(&device, 5, 123);
+        let start_tokens = [1u32, 2, 3];
+        let max_new = 5;
+        let options = GenerateOptions {
+            max_new_tokens: max_new,
+            ..GenerateOptions::default()
+        };
+
+        let cached_tokens = model
+            .generate(&client, &encoder_out, &start_tokens, &options)
+            .expect("cached generate");
+        assert_eq!(cached_tokens.len(), max_new);
+
+        // Reference greedy decode via full uncached forward_inference each step.
+        let mut seq: Vec<i64> = start_tokens.iter().map(|&t| t as i64).collect();
+        let mut uncached_tokens = Vec::with_capacity(max_new);
+        for _ in 0..max_new {
+            let ids = Tensor::<CpuRuntime>::from_slice(&seq, &[1, seq.len()], &device).unwrap();
+            let logits = model
+                .decoder
+                .forward_inference(&client, &ids, &encoder_out, 0)
+                .expect("uncached step");
+            let next = greedy_pick_last(&client, &logits, None).expect("pick");
+            uncached_tokens.push(next);
+            seq.push(next as i64);
+        }
+
+        assert_eq!(
+            cached_tokens, uncached_tokens,
+            "in-place KV-cached generate must match uncached greedy decode"
         );
     }
 }

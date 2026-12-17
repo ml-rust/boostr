@@ -25,4 +25,4 @@ pub use scale::{
     MelScale, hz_to_mel, hz_to_mel_slaney, mel_frequencies, mel_frequencies_with, mel_to_hz,
     mel_to_hz_slaney,
 };
-pub use spectrogram::{compute_mel_spectrogram, compute_mel_spectrogram_with};
+pub use spectrogram::{MelFrontend, compute_mel_spectrogram, compute_mel_spectrogram_with};

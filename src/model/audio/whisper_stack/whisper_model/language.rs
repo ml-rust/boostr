@@ -3,6 +3,7 @@
 use super::mask::{allow_only_mask, greedy_pick_last};
 use super::model::WhisperModel;
 use crate::error::{Error, Result};
+use crate::ops::KvCacheOps;
 use numr::dtype::DType;
 use numr::ops::{
     ActivationOps, BinaryOps, ConditionalOps, MatmulOps, NormalizationOps, ReduceOps, ScalarOps,
@@ -38,7 +39,8 @@ impl<R: Runtime<DType = DType>> WhisperModel<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>,
+            + numr::ops::IndexingOps<R>
+            + KvCacheOps<R>,
         R::Client: TensorOps<R> + ScalarOps<R>,
     {
         let batch = encoder_out.shape()[0];
@@ -50,7 +52,7 @@ impl<R: Runtime<DType = DType>> WhisperModel<R> {
         let vocab_size = self.decoder.vocab_size();
         let mask = allow_only_mask::<R>(candidates, vocab_size, encoder_out.device())?;
 
-        let mut cache = self.decoder.new_cache();
+        let mut cache = self.new_cache();
         let prefix = Tensor::<R>::from_slice(&[sot_token as i64], &[1, 1], encoder_out.device())?;
         let logits =
             self.decoder

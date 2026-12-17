@@ -73,16 +73,33 @@ pub(super) fn causal_mask<R: Runtime<DType = DType>>(
     seq_len: usize,
     device: &R::Device,
 ) -> Result<Tensor<R>> {
-    let mut mask = vec![0.0f32; seq_len * seq_len];
-    for i in 0..seq_len {
-        for j in (i + 1)..seq_len {
-            mask[i * seq_len + j] = f32::NEG_INFINITY;
+    causal_mask_rect(batch, num_heads, seq_len, 0, device)
+}
+
+/// Rectangular causal additive mask `[B, H, cur_len, prev_len + cur_len]`.
+///
+/// Query row `i` (absolute position `prev_len + i`) attends to key columns
+/// `0..=(prev_len + i)` (`0.0`) and masks future columns `(prev_len + i + 1)..`
+/// (`f32::NEG_INFINITY`).
+pub(super) fn causal_mask_rect<R: Runtime<DType = DType>>(
+    batch: usize,
+    num_heads: usize,
+    cur_len: usize,
+    prev_len: usize,
+    device: &R::Device,
+) -> Result<Tensor<R>> {
+    let total_len = prev_len + cur_len;
+    let mut mask = vec![0.0f32; cur_len * total_len];
+    for i in 0..cur_len {
+        let cutoff = prev_len + i + 1;
+        for j in cutoff..total_len {
+            mask[i * total_len + j] = f32::NEG_INFINITY;
         }
     }
     // Upload as f32; cast to scores' dtype is handled by runtime on add-broadcast.
-    let mask_tensor = Tensor::<R>::from_slice(&mask, &[1, 1, seq_len, seq_len], device)?;
+    let mask_tensor = Tensor::<R>::from_slice(&mask, &[1, 1, cur_len, total_len], device)?;
     mask_tensor
-        .broadcast_to(&[batch, num_heads, seq_len, seq_len])
+        .broadcast_to(&[batch, num_heads, cur_len, total_len])
         .map_err(Error::Numr)?
         .contiguous()
         .map_err(Error::Numr)

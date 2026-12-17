@@ -4,7 +4,7 @@ use super::filterbank::MelNorm;
 use super::scale::MelScale;
 
 /// How mel energies are compressed to the returned values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogSpec {
     /// `ln(max(energy, 1e-10))`.
     Natural,

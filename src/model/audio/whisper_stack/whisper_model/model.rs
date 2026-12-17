@@ -2,7 +2,7 @@
 
 use crate::error::Result;
 use crate::model::audio::whisper::WhisperEncoder;
-use crate::model::audio::whisper_decoder::WhisperDecoder;
+use crate::model::audio::whisper_decoder::{DecoderCache, WhisperDecoder};
 use crate::model::config::AudioConfig;
 use crate::nn::VarBuilder;
 use numr::dtype::DType;
@@ -39,6 +39,12 @@ impl<R: Runtime<DType = DType>> WhisperModel<R> {
 
     pub fn config(&self) -> &AudioConfig {
         &self.config
+    }
+
+    /// Allocate an empty decoder KV cache sized for this model's
+    /// `max_target_positions`.
+    pub fn new_cache(&self) -> DecoderCache<R> {
+        self.decoder.new_cache()
     }
 
     /// Run the encoder on a mel spectrogram tensor `[B, num_mel_bins, audio_len]`.

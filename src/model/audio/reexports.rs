@@ -2,8 +2,8 @@
 //! and gated model tree.
 
 pub use super::mel::{
-    LogSpec, MelNorm, MelOptions, MelScale, compute_mel_spectrogram, compute_mel_spectrogram_with,
-    mel_filterbank,
+    LogSpec, MelFrontend, MelNorm, MelOptions, MelScale, compute_mel_spectrogram,
+    compute_mel_spectrogram_with, mel_filterbank,
 };
 pub use super::phoneme_vocab::{PhonemeVocab, phonemes_to_ids};
 pub use super::stft::{

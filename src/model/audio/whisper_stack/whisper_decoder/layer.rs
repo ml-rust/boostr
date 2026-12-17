@@ -2,9 +2,10 @@
 
 use super::attention_core::attend;
 use super::cache::DecoderLayerCache;
-use super::helpers::{causal_mask, load_attn, load_layernorm, reshape_heads};
+use super::helpers::{causal_mask, causal_mask_rect, load_attn, load_layernorm, reshape_heads};
 use crate::error::{Error, Result};
 use crate::nn::{LayerNorm, Linear, VarBuilder};
+use crate::ops::KvCacheOps;
 use numr::autograd::Var;
 use numr::dtype::DType;
 use numr::ops::{
@@ -174,7 +175,8 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             + ReduceOps<R>
             + ShapeOps<R>
             + UnaryOps<R>
-            + ConditionalOps<R>,
+            + ConditionalOps<R>
+            + KvCacheOps<R>,
         R::Client: TensorOps<R> + ScalarOps<R>,
     {
         self.forward_with_cache_capturing(client, x, encoder_out, cache, None)
@@ -204,7 +206,8 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             + ReduceOps<R>
             + ShapeOps<R>
             + UnaryOps<R>
-            + ConditionalOps<R>,
+            + ConditionalOps<R>
+            + KvCacheOps<R>,
         R::Client: TensorOps<R> + ScalarOps<R>,
     {
         // Self-attention block with KV cache.
@@ -255,7 +258,8 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             + ActivationOps<R>
             + ShapeOps<R>
             + UnaryOps<R>
-            + ConditionalOps<R>,
+            + ConditionalOps<R>
+            + KvCacheOps<R>,
         R::Client: TensorOps<R>,
     {
         let shape = x.shape();
@@ -283,23 +287,72 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             self.head_dim,
         )?;
 
-        // Concatenate past K/V with the new ones along the time axis (dim=2 in [B,H,T,D]).
-        let k_all = match cache.self_k.take() {
-            Some(prev) => client.cat(&[&prev, &k_new], 2).map_err(Error::Numr)?,
-            None => k_new,
-        };
-        let v_all = match cache.self_v.take() {
-            Some(prev) => client.cat(&[&prev, &v_new], 2).map_err(Error::Numr)?,
-            None => v_new,
+        let prev_len = cache.self_seq_len;
+        let new_len = prev_len
+            .checked_add(cur_len)
+            .ok_or_else(|| Error::ModelError {
+                reason: format!("KV cache length overflow: prev_len={prev_len}, cur_len={cur_len}"),
+            })?;
+
+        let kv_dtype = k_new.dtype();
+        let shape_or_dtype_mismatch = match (&cache.self_k, &cache.self_v) {
+            (Some(k_buf), Some(v_buf)) => {
+                let ks = k_buf.shape();
+                let vs = v_buf.shape();
+                ks[0] != batch
+                    || ks[1] != self.num_heads
+                    || ks[3] != self.head_dim
+                    || k_buf.dtype() != kv_dtype
+                    || vs != ks
+                    || v_buf.dtype() != kv_dtype
+            }
+            _ => true,
         };
 
-        // Apply causal mask only for prefill (cur_len > 1 AND cache was empty
-        // before this call — in which case k_all's time dim equals cur_len).
-        let mask = if cur_len > 1 && k_all.shape()[2] == cur_len {
+        if shape_or_dtype_mismatch {
+            if prev_len > 0 {
+                return Err(Error::InvalidArgument {
+                    arg: "cache",
+                    reason: format!(
+                        "cannot change batch ({batch}) or dtype ({kv_dtype:?}) with non-empty KV cache (self_seq_len={prev_len}); call DecoderCache::reset() first"
+                    ),
+                });
+            }
+            let capacity = if cache.max_seq_len > 0 {
+                cache.max_seq_len
+            } else {
+                new_len
+            };
+            let cache_shape = [batch, self.num_heads, capacity, self.head_dim];
+            cache.self_k = Some(Tensor::<R>::zeros(&cache_shape, kv_dtype, q.device())?);
+            cache.self_v = Some(Tensor::<R>::zeros(&cache_shape, kv_dtype, q.device())?);
+        }
+
+        let k_cache = cache.self_k.as_ref().ok_or_else(|| Error::ModelError {
+            reason: "self_k cache buffer missing right after allocation".into(),
+        })?;
+        let v_cache = cache.self_v.as_ref().ok_or_else(|| Error::ModelError {
+            reason: "self_v cache buffer missing right after allocation".into(),
+        })?;
+
+        client.kv_cache_update(k_cache, v_cache, &k_new, &v_new, prev_len)?;
+
+        let k_all = k_cache.narrow(2, 0, new_len).map_err(Error::Numr)?;
+        let v_all = v_cache.narrow(2, 0, new_len).map_err(Error::Numr)?;
+
+        let mask = if prev_len == 0 && cur_len > 1 {
             Some(causal_mask::<R>(
                 batch,
                 self.num_heads,
                 cur_len,
+                q.device(),
+            )?)
+        } else if prev_len > 0 && cur_len > 1 {
+            Some(causal_mask_rect::<R>(
+                batch,
+                self.num_heads,
+                cur_len,
+                prev_len,
                 q.device(),
             )?)
         } else {
@@ -316,9 +369,7 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             None,
         )?;
 
-        // Write back updated K/V.
-        cache.self_k = Some(k_all);
-        cache.self_v = Some(v_all);
+        cache.self_seq_len = new_len;
 
         let projected = self.self_out_proj.forward(client, &Var::new(out, false))?;
         Ok(projected.tensor().clone())

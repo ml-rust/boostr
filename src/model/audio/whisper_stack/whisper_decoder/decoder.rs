@@ -1,13 +1,14 @@
 //! Full Whisper decoder: embeddings → N layers → final LN → tied logits head.
 //! Holds the decoder state, its loader, and the KV-cached forward.
 
-use super::cache::{DecoderCache, DecoderLayerCache};
+use super::cache::DecoderCache;
 use super::capture::CrossAttentionCapture;
 use super::helpers::load_layernorm;
 use super::layer::WhisperDecoderLayer;
 use crate::error::{Error, Result};
 use crate::model::config::AudioConfig;
 use crate::nn::{Embedding, LayerNorm, VarBuilder};
+use crate::ops::KvCacheOps;
 use numr::autograd::Var;
 use numr::dtype::DType;
 use numr::ops::{
@@ -30,6 +31,7 @@ pub struct WhisperDecoder<R: Runtime> {
     pub(super) tied_out_weight: Tensor<R>,
     vocab_size: usize,
     pub(super) hidden_size: usize,
+    max_target_positions: usize,
 }
 
 impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
@@ -72,6 +74,7 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
             tied_out_weight,
             vocab_size: config.vocab_size,
             hidden_size: hidden,
+            max_target_positions: config.max_target_positions,
         })
     }
 
@@ -84,13 +87,9 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
         self.layers.len()
     }
 
-    /// Allocate an empty KV cache sized for this decoder.
+    /// Allocate an empty KV cache sized for this decoder (`max_target_positions`).
     pub fn new_cache(&self) -> DecoderCache<R> {
-        DecoderCache {
-            layers: (0..self.layers.len())
-                .map(|_| DecoderLayerCache::default())
-                .collect(),
-        }
+        DecoderCache::with_max_seq_len(self.layers.len(), self.max_target_positions)
     }
 
     /// Forward pass using a KV cache. Suitable for both prefill (multi-token
@@ -120,7 +119,8 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>,
+            + numr::ops::IndexingOps<R>
+            + KvCacheOps<R>,
         R::Client: TensorOps<R> + ScalarOps<R>,
     {
         self.forward_with_cache_capturing(
@@ -157,7 +157,8 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>,
+            + numr::ops::IndexingOps<R>
+            + KvCacheOps<R>,
         R::Client: TensorOps<R> + ScalarOps<R>,
     {
         assert_eq!(

@@ -3,7 +3,7 @@
 use super::scale::{MelScale, mel_frequencies_with};
 
 /// Post-construction scaling applied to each triangular filter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MelNorm {
     /// Leave the unit-peak triangles as built.
     None,
@@ -61,6 +61,56 @@ pub fn mel_filterbank(
         }
     }
     filterbank
+}
+
+/// Sparse representation of one triangular mel filter: only the contiguous
+/// non-zero FFT bin span `[k_start .. k_start + weights.len()]`.
+#[derive(Debug, Clone)]
+pub(super) struct SparseMelFilter {
+    pub(super) k_start: usize,
+    pub(super) weights: Vec<f64>,
+}
+
+/// Build the sparse-trimmed `[num_mel_bins]` triangular filterbank.
+///
+/// Trims leading and trailing exact `0.0` weights from each row of
+/// [`mel_filterbank`], preserving bit-exact `f64` dot-product parity while
+/// skipping zero bins.
+pub(super) fn sparse_mel_filterbank(
+    num_mel_bins: usize,
+    n_fft: usize,
+    sample_rate: f64,
+    fmin: f64,
+    fmax: f64,
+    scale: MelScale,
+    normalize: MelNorm,
+) -> Vec<SparseMelFilter> {
+    let num_fft_bins = n_fft / 2 + 1;
+    let dense = mel_filterbank(
+        num_mel_bins,
+        n_fft,
+        sample_rate,
+        fmin,
+        fmax,
+        scale,
+        normalize,
+    );
+    let mut sparse = Vec::with_capacity(num_mel_bins);
+    for row in dense.chunks_exact(num_fft_bins) {
+        let first = row.iter().position(|&w| w != 0.0);
+        let last = row.iter().rposition(|&w| w != 0.0);
+        match (first, last) {
+            (Some(start), Some(end)) => sparse.push(SparseMelFilter {
+                k_start: start,
+                weights: row[start..=end].to_vec(),
+            }),
+            _ => sparse.push(SparseMelFilter {
+                k_start: 0,
+                weights: Vec::new(),
+            }),
+        }
+    }
+    sparse
 }
 
 #[cfg(test)]

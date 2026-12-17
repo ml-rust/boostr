@@ -123,6 +123,9 @@ vits = ["audio"]
 # audio tower, the RoBERTa text tower on `model::encoder`, and the log-mel
 # front end.
 clap = ["audio"]
+# Smart Turn v3 turn-detection classifier (8 s Whisper-tiny encoder + attention
+# pooling + MLP head).
+smart-turn = ["audio"]
 
 # spaCy's CNN part-of-speech tagger (`model::text::spacy_tagger`): the
 # `tok2vec` + `tagger` network of `en_core_web_sm`. Text only; implies no
@@ -196,6 +199,7 @@ features = [
   "silero-vad",
   "vits",
   "clap",
+  "smart-turn",
   "spacy-tagger",
   "super-resolution",
   "f16",
@@ -237,6 +241,10 @@ required-features = ["neucodec"]
 [[test]]
 name = "silero_vad_parity"
 required-features = ["silero-vad"]
+
+[[test]]
+name = "smart_turn_parity"
+required-features = ["smart-turn"]
 
 [[test]]
 name = "whisper_mel_parity"

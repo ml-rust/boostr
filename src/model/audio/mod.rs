@@ -13,6 +13,8 @@ pub mod mel;
 pub mod neucodec;
 pub mod phoneme_vocab;
 mod reexports;
+#[cfg(feature = "smart-turn")]
+pub mod smart_turn;
 pub mod stft;
 #[cfg(feature = "silero-vad")]
 pub mod vad;
@@ -20,7 +22,7 @@ pub mod vad;
 pub mod vits;
 #[cfg(feature = "voxcpm")]
 pub mod voxcpm;
-#[cfg(feature = "whisper")]
+#[cfg(any(feature = "whisper", feature = "smart-turn"))]
 mod whisper_stack;
 
 pub use reexports::*;

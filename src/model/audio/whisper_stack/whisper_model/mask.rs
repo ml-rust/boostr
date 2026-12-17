@@ -104,12 +104,32 @@ where
         None => last,
     };
 
-    // Device-side argmax over the vocab dimension → [1, 1] of I64.
+    // Device-side argmax over the vocab dimension → [1, 1] of I64 (CPU/CUDA) or I32 (WGPU).
     let index = client.argmax(&scored, 2, false).map_err(Error::Numr)?;
-    let host: Vec<i64> = index.try_to_vec().map_err(Error::Numr)?;
-    let picked = host.first().copied().ok_or_else(|| Error::ModelError {
-        reason: "argmax over the vocab dimension returned an empty index tensor".into(),
-    })?;
+    let picked: i64 = match index.dtype() {
+        DType::I64 => index
+            .try_to_vec::<i64>()
+            .map_err(Error::Numr)?
+            .first()
+            .copied()
+            .ok_or_else(|| Error::ModelError {
+                reason: "argmax over the vocab dimension returned an empty index tensor".into(),
+            })?,
+        DType::I32 => index
+            .try_to_vec::<i32>()
+            .map_err(Error::Numr)?
+            .first()
+            .copied()
+            .map(i64::from)
+            .ok_or_else(|| Error::ModelError {
+                reason: "argmax over the vocab dimension returned an empty index tensor".into(),
+            })?,
+        other => {
+            return Err(Error::ModelError {
+                reason: format!("argmax returned unsupported index dtype {other:?}"),
+            });
+        }
+    };
     u32::try_from(picked).map_err(|_| Error::ModelError {
         reason: format!("argmax returned an out-of-range token index {picked}"),
     })

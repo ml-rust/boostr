@@ -7,28 +7,33 @@ use super::helpers::load_layernorm;
 use super::layer::WhisperDecoderLayer;
 use crate::error::{Error, Result};
 use crate::model::config::AudioConfig;
-use crate::nn::{Embedding, LayerNorm, VarBuilder};
+use crate::nn::linear::QuantLinear;
+use crate::nn::weight::Weight;
+use crate::nn::{
+    Embedding, LayerNorm, Linear, MaybeQuantEmbedding, MaybeQuantLinear, QuantEmbedding, VarBuilder,
+};
 use crate::ops::KvCacheOps;
+use crate::quant::traits::{DequantOps, QuantMatmulOps};
 use numr::autograd::Var;
 use numr::dtype::DType;
 use numr::ops::{
-    ActivationOps, BinaryOps, ConditionalOps, MatmulOps, NormalizationOps, ReduceOps, ScalarOps,
-    ShapeOps, TensorOps, UnaryOps,
+    ActivationOps, BinaryOps, ConditionalOps, IndexingOps, MatmulOps, NormalizationOps, ReduceOps,
+    ScalarOps, ShapeOps, TensorOps, TypeConversionOps, UnaryOps,
 };
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
 /// Whisper decoder: token+positional embeddings → N layers with cross-attn → final LN → tied `proj_out`.
 pub struct WhisperDecoder<R: Runtime> {
-    pub(super) embed_tokens: Embedding<R>,
+    pub(super) embed_tokens: MaybeQuantEmbedding<R>,
     /// Shape `[max_target_positions, hidden]`, added to token embeddings at the
     /// current decoding position(s).
     pub(super) embed_positions: Tensor<R>,
     pub(super) layers: Vec<WhisperDecoderLayer<R>>,
     pub(super) layer_norm: LayerNorm<R>,
-    /// Tied to `embed_tokens.weight` (shape `[vocab, hidden]`). We keep an owned
-    /// handle here and use matmul with transposed embedding matrix as the logits head.
-    pub(super) tied_out_weight: Tensor<R>,
+    /// Tied to `embed_tokens` storage (shape `[vocab, hidden]`, no bias).
+    /// Runs `quant_matmul` directly when `embed_tokens` is block-quantized.
+    pub(super) tied_out: MaybeQuantLinear<R>,
     vocab_size: usize,
     pub(super) hidden_size: usize,
     max_target_positions: usize,
@@ -39,19 +44,37 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
     /// (typically `vb.pp("model").pp("decoder")` for HF checkpoints).
     ///
     /// `proj_out.weight` is assumed tied to `embed_tokens.weight`.
-    pub fn from_varbuilder(vb: &mut VarBuilder<'_, R>, config: &AudioConfig) -> Result<Self> {
+    pub fn from_varbuilder(vb: &mut VarBuilder<'_, R>, config: &AudioConfig) -> Result<Self>
+    where
+        R::Client: DequantOps<R>,
+    {
         let hidden = config.hidden_size;
         let num_heads = config.num_heads;
         let num_layers = config.decoder_layer_count();
 
         let mut tok_vb = vb.pp("embed_tokens");
-        let tok_weight = tok_vb.take_tensor("weight")?;
+        let tok_weight = tok_vb.take_weight("weight")?;
         drop(tok_vb);
-        let tied_out_weight = tok_weight.clone();
-        let embed_tokens = Embedding::new(tok_weight, false);
+        let (embed_tokens, tied_out) = match tok_weight {
+            Weight::Standard(t) => {
+                let tied = MaybeQuantLinear::Standard(Linear::new(t.clone(), None, false));
+                let emb = MaybeQuantEmbedding::Standard(Embedding::new(t, false));
+                (emb, tied)
+            }
+            Weight::Quantized(qt) => {
+                let tied = MaybeQuantLinear::Quantized(QuantLinear::new(qt.clone(), None));
+                let emb = MaybeQuantEmbedding::Quantized(QuantEmbedding::new(qt));
+                (emb, tied)
+            }
+            Weight::DecomposedQuant(_) => {
+                return Err(Error::ModelError {
+                    reason: "decomposed quantized weights (AWQ/GPTQ) are not supported for Whisper embed_tokens".into(),
+                });
+            }
+        };
 
         let mut pos_vb = vb.pp("embed_positions");
-        let embed_positions = pos_vb.take_tensor("weight")?;
+        let embed_positions = pos_vb.take_tensor_dequant("weight", DType::F32)?;
         drop(pos_vb);
 
         let mut layers = Vec::with_capacity(num_layers);
@@ -71,7 +94,7 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
             embed_positions,
             layers,
             layer_norm,
-            tied_out_weight,
+            tied_out,
             vocab_size: config.vocab_size,
             hidden_size: hidden,
             max_target_positions: config.max_target_positions,
@@ -90,6 +113,11 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
     /// Allocate an empty KV cache sized for this decoder (`max_target_positions`).
     pub fn new_cache(&self) -> DecoderCache<R> {
         DecoderCache::with_max_seq_len(self.layers.len(), self.max_target_positions)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_tied_out_quantized(&self) -> bool {
+        matches!(self.tied_out, MaybeQuantLinear::Quantized(_))
     }
 
     /// Forward pass using a KV cache. Suitable for both prefill (multi-token
@@ -119,9 +147,12 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>
+            + IndexingOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>
+            + DequantOps<R>
             + KvCacheOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + DequantOps<R> + MatmulOps<R> + IndexingOps<R>,
     {
         self.forward_with_cache_capturing(
             client,
@@ -157,9 +188,12 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>
+            + IndexingOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>
+            + DequantOps<R>
             + KvCacheOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + DequantOps<R> + MatmulOps<R> + IndexingOps<R>,
     {
         assert_eq!(
             cache.layers.len(),
@@ -201,11 +235,7 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
         }
 
         let normed = self.layer_norm.forward(client, &Var::new(hidden, false))?;
-        let hidden = normed.tensor().clone();
-
-        // w_t stays a view so the matmul reads the weight transposed without a copy.
-        let w_t = self.tied_out_weight.transpose(0, 1).map_err(Error::Numr)?;
-        let logits = client.matmul(&hidden, &w_t).map_err(Error::Numr)?;
-        Ok(logits)
+        let logits = self.tied_out.forward(client, &normed)?;
+        Ok(logits.tensor().clone())
     }
 }

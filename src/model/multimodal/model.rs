@@ -274,8 +274,16 @@ impl<R: Runtime<DType = DType>> MultimodalModel<R> {
             + ConvOps<R>
             + ReduceOps<R>
             + ShapeOps<R>
-            + UnaryOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R> + ConvOps<R> + ReduceOps<R> + BinaryOps<R>,
+            + UnaryOps<R>
+            + numr::ops::TypeConversionOps<R>
+            + crate::quant::QuantMatmulOps<R>,
+        R::Client: TensorOps<R>
+            + ScalarOps<R>
+            + ConvOps<R>
+            + ReduceOps<R>
+            + BinaryOps<R>
+            + crate::quant::DequantOps<R>
+            + MatmulOps<R>,
     {
         let encoder = self
             .audio_encoder

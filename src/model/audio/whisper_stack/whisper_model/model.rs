@@ -5,10 +5,11 @@ use crate::model::audio::whisper::WhisperEncoder;
 use crate::model::audio::whisper_decoder::{DecoderCache, WhisperDecoder};
 use crate::model::config::AudioConfig;
 use crate::nn::VarBuilder;
+use crate::quant::traits::{DequantOps, QuantMatmulOps};
 use numr::dtype::DType;
 use numr::ops::{
     ActivationOps, BinaryOps, ConvOps, MatmulOps, NormalizationOps, ReduceOps, ScalarOps, ShapeOps,
-    TensorOps,
+    TensorOps, TypeConversionOps,
 };
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
@@ -23,7 +24,10 @@ pub struct WhisperModel<R: Runtime> {
 impl<R: Runtime<DType = DType>> WhisperModel<R> {
     /// Load from a VarBuilder rooted at the model top level. Expects `model.encoder.*`
     /// and `model.decoder.*` underneath.
-    pub fn from_varbuilder(vb: &mut VarBuilder<'_, R>, config: &AudioConfig) -> Result<Self> {
+    pub fn from_varbuilder(vb: &mut VarBuilder<'_, R>, config: &AudioConfig) -> Result<Self>
+    where
+        R::Client: DequantOps<R>,
+    {
         let mut model_vb = vb.pp("model");
         let mut enc_vb = model_vb.pp("encoder");
         let encoder = WhisperEncoder::from_varbuilder(&mut enc_vb, config)?;
@@ -62,8 +66,16 @@ impl<R: Runtime<DType = DType>> WhisperModel<R> {
             + NormalizationOps<R>
             + ConvOps<R>
             + ReduceOps<R>
-            + ShapeOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R> + ConvOps<R> + ReduceOps<R> + BinaryOps<R>,
+            + ShapeOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>,
+        R::Client: TensorOps<R>
+            + ScalarOps<R>
+            + ConvOps<R>
+            + ReduceOps<R>
+            + BinaryOps<R>
+            + DequantOps<R>
+            + MatmulOps<R>,
     {
         self.encoder.forward_inference(client, mel)
     }

@@ -4,7 +4,7 @@
 //! - `model.encoder.*` → `WhisperEncoder`
 //! - `model.decoder.*` → `WhisperDecoder`
 //! - `proj_out.weight` is tied to `model.decoder.embed_tokens.weight`
-//!   (the decoder already takes care of this via its `tied_out_weight`).
+//!   (the decoder already takes care of this via its `tied_out`).
 
 mod alignment;
 mod generate;

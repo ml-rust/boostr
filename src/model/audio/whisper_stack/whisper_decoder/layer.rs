@@ -4,13 +4,14 @@ use super::attention_core::attend;
 use super::cache::DecoderLayerCache;
 use super::helpers::{causal_mask, causal_mask_rect, load_attn, load_layernorm, reshape_heads};
 use crate::error::{Error, Result};
-use crate::nn::{LayerNorm, Linear, VarBuilder};
+use crate::nn::{LayerNorm, MaybeQuantLinear, VarBuilder};
 use crate::ops::KvCacheOps;
+use crate::quant::traits::{DequantOps, QuantMatmulOps};
 use numr::autograd::Var;
 use numr::dtype::DType;
 use numr::ops::{
     ActivationOps, BinaryOps, ConditionalOps, MatmulOps, NormalizationOps, ReduceOps, ScalarOps,
-    ShapeOps, TensorOps, UnaryOps,
+    ShapeOps, TensorOps, TypeConversionOps, UnaryOps,
 };
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
@@ -21,20 +22,20 @@ use numr::tensor::Tensor;
 ///   pre-norm → MLP (GELU) → residual
 pub struct WhisperDecoderLayer<R: Runtime> {
     self_attn_ln: LayerNorm<R>,
-    self_q_proj: Linear<R>,
-    self_k_proj: Linear<R>,
-    self_v_proj: Linear<R>,
-    self_out_proj: Linear<R>,
+    self_q_proj: MaybeQuantLinear<R>,
+    self_k_proj: MaybeQuantLinear<R>,
+    self_v_proj: MaybeQuantLinear<R>,
+    self_out_proj: MaybeQuantLinear<R>,
 
     cross_attn_ln: LayerNorm<R>,
-    pub(super) cross_q_proj: Linear<R>,
-    pub(super) cross_k_proj: Linear<R>,
-    pub(super) cross_v_proj: Linear<R>,
-    pub(super) cross_out_proj: Linear<R>,
+    pub(super) cross_q_proj: MaybeQuantLinear<R>,
+    pub(super) cross_k_proj: MaybeQuantLinear<R>,
+    pub(super) cross_v_proj: MaybeQuantLinear<R>,
+    pub(super) cross_out_proj: MaybeQuantLinear<R>,
 
     final_ln: LayerNorm<R>,
-    fc1: Linear<R>,
-    fc2: Linear<R>,
+    fc1: MaybeQuantLinear<R>,
+    fc2: MaybeQuantLinear<R>,
 
     pub(super) num_heads: usize,
     pub(super) head_dim: usize,
@@ -59,18 +60,10 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
 
         // FFN
         let mut fc1_vb = vb.pp("fc1");
-        let fc1 = Linear::new(
-            fc1_vb.take_tensor("weight")?,
-            fc1_vb.take_tensor_optional("bias")?,
-            false,
-        );
+        let fc1 = fc1_vb.take_maybe_quant_linear("weight", Some("bias"))?;
         drop(fc1_vb);
         let mut fc2_vb = vb.pp("fc2");
-        let fc2 = Linear::new(
-            fc2_vb.take_tensor("weight")?,
-            fc2_vb.take_tensor_optional("bias")?,
-            false,
-        );
+        let fc2 = fc2_vb.take_maybe_quant_linear("weight", Some("bias"))?;
         drop(fc2_vb);
 
         let final_ln = load_layernorm(vb, "final_layer_norm")?;
@@ -119,8 +112,10 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             + ReduceOps<R>
             + ShapeOps<R>
             + UnaryOps<R>
-            + ConditionalOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R>,
+            + ConditionalOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + DequantOps<R> + MatmulOps<R>,
     {
         // Self-attention block (causal).
         let normed = self
@@ -176,8 +171,10 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>
             + KvCacheOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + DequantOps<R> + MatmulOps<R>,
     {
         self.forward_with_cache_capturing(client, x, encoder_out, cache, None)
     }
@@ -207,8 +204,10 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>
             + KvCacheOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + DequantOps<R> + MatmulOps<R>,
     {
         // Self-attention block with KV cache.
         let normed = self
@@ -259,8 +258,10 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>
             + KvCacheOps<R>,
-        R::Client: TensorOps<R>,
+        R::Client: TensorOps<R> + DequantOps<R> + MatmulOps<R>,
     {
         let shape = x.shape();
         let batch = shape[0];
@@ -385,8 +386,10 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             + ActivationOps<R>
             + ShapeOps<R>
             + UnaryOps<R>
-            + ConditionalOps<R>,
-        R::Client: TensorOps<R>,
+            + ConditionalOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>,
+        R::Client: TensorOps<R> + DequantOps<R> + MatmulOps<R>,
     {
         let shape = x.shape();
         let batch = shape[0];

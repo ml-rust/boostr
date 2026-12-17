@@ -8,11 +8,13 @@ use crate::model::config::AudioConfig;
 use crate::nn::VarBuilder;
 use crate::nn::conv1d::Conv1d;
 use crate::nn::layernorm::LayerNorm;
-use crate::nn::linear::Linear;
+use crate::nn::linear::MaybeQuantLinear;
+use crate::quant::traits::{DequantOps, QuantMatmulOps};
 use numr::autograd::Var;
+use numr::dtype::DType;
 use numr::ops::{
     ActivationOps, BinaryOps, ConvOps, MatmulOps, NormalizationOps, ReduceOps, ScalarOps, ShapeOps,
-    TensorOps,
+    TensorOps, TypeConversionOps,
 };
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
@@ -22,18 +24,18 @@ use numr::tensor::Tensor;
 /// Standard transformer encoder with bidirectional (non-causal) self-attention.
 pub struct WhisperEncoderLayer<R: Runtime> {
     ln1: LayerNorm<R>,
-    q_proj: Linear<R>,
-    k_proj: Linear<R>,
-    v_proj: Linear<R>,
-    out_proj: Linear<R>,
+    q_proj: MaybeQuantLinear<R>,
+    k_proj: MaybeQuantLinear<R>,
+    v_proj: MaybeQuantLinear<R>,
+    out_proj: MaybeQuantLinear<R>,
     ln2: LayerNorm<R>,
-    fc1: Linear<R>,
-    fc2: Linear<R>,
+    fc1: MaybeQuantLinear<R>,
+    fc2: MaybeQuantLinear<R>,
     num_heads: usize,
     head_dim: usize,
 }
 
-impl<R: Runtime> WhisperEncoderLayer<R> {
+impl<R: Runtime<DType = DType>> WhisperEncoderLayer<R> {
     /// Load a single encoder layer from a VarBuilder scoped to this layer's prefix.
     pub fn from_varbuilder(
         vb: &mut VarBuilder<'_, R>,
@@ -44,21 +46,11 @@ impl<R: Runtime> WhisperEncoderLayer<R> {
 
         let mut self_attn = vb.pp("self_attn");
 
-        let q_w = self_attn.take_tensor("q_proj.weight")?;
-        let q_b = self_attn.take_tensor_optional("q_proj.bias")?;
-        let q_proj = Linear::new(q_w, q_b, false);
-
-        let k_w = self_attn.take_tensor("k_proj.weight")?;
-        let k_b = self_attn.take_tensor_optional("k_proj.bias")?;
-        let k_proj = Linear::new(k_w, k_b, false);
-
-        let v_w = self_attn.take_tensor("v_proj.weight")?;
-        let v_b = self_attn.take_tensor_optional("v_proj.bias")?;
-        let v_proj = Linear::new(v_w, v_b, false);
-
-        let out_w = self_attn.take_tensor("out_proj.weight")?;
-        let out_b = self_attn.take_tensor_optional("out_proj.bias")?;
-        let out_proj = Linear::new(out_w, out_b, false);
+        let q_proj = self_attn.take_maybe_quant_linear("q_proj.weight", Some("q_proj.bias"))?;
+        let k_proj = self_attn.take_maybe_quant_linear("k_proj.weight", Some("k_proj.bias"))?;
+        let v_proj = self_attn.take_maybe_quant_linear("v_proj.weight", Some("v_proj.bias"))?;
+        let out_proj =
+            self_attn.take_maybe_quant_linear("out_proj.weight", Some("out_proj.bias"))?;
 
         drop(self_attn);
 
@@ -69,15 +61,11 @@ impl<R: Runtime> WhisperEncoderLayer<R> {
         drop(ln1_vb);
 
         let mut fc_vb = vb.pp("fc1");
-        let fc1_w = fc_vb.take_tensor("weight")?;
-        let fc1_b = fc_vb.take_tensor_optional("bias")?;
-        let fc1 = Linear::new(fc1_w, fc1_b, false);
+        let fc1 = fc_vb.take_maybe_quant_linear("weight", Some("bias"))?;
         drop(fc_vb);
 
         let mut fc2_vb = vb.pp("fc2");
-        let fc2_w = fc2_vb.take_tensor("weight")?;
-        let fc2_b = fc2_vb.take_tensor_optional("bias")?;
-        let fc2 = Linear::new(fc2_w, fc2_b, false);
+        let fc2 = fc2_vb.take_maybe_quant_linear("weight", Some("bias"))?;
         drop(fc2_vb);
 
         let mut ln2_vb = vb.pp("final_layer_norm");
@@ -113,8 +101,10 @@ impl<R: Runtime> WhisperEncoderLayer<R> {
             + ActivationOps<R>
             + NormalizationOps<R>
             + ReduceOps<R>
-            + ShapeOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R>,
+            + ShapeOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + DequantOps<R> + MatmulOps<R>,
     {
         let shape = x.shape();
         let batch = shape[0];
@@ -214,14 +204,20 @@ pub struct WhisperEncoder<R: Runtime> {
     ln_post: LayerNorm<R>,
 }
 
-impl<R: Runtime> WhisperEncoder<R> {
+impl<R: Runtime<DType = DType>> WhisperEncoder<R> {
     /// Load from a VarBuilder and AudioConfig.
-    pub fn from_varbuilder(vb: &mut VarBuilder<'_, R>, config: &AudioConfig) -> Result<Self> {
+    pub fn from_varbuilder(vb: &mut VarBuilder<'_, R>, config: &AudioConfig) -> Result<Self>
+    where
+        R::Client: DequantOps<R>,
+    {
         let hidden = config.hidden_size;
-        // Conv stem
+        // Conv stem (dequantize if stored quantized in GGUF; preserve dense dtype otherwise).
         let mut conv1_vb = vb.pp("conv1");
-        let conv1_w = conv1_vb.take_tensor("weight")?;
-        let conv1_b = conv1_vb.take_tensor_optional("bias")?;
+        let conv1_w = conv1_vb.take_tensor_dequant("weight", DType::F32)?;
+        let conv1_b = conv1_vb
+            .take_tensor_optional("bias")?
+            .map(|b| normalize_conv_bias(b, hidden, "encoder.conv1.bias"))
+            .transpose()?;
         drop(conv1_vb);
         let conv1 = Conv1d::new(
             conv1_w,
@@ -234,8 +230,11 @@ impl<R: Runtime> WhisperEncoder<R> {
         );
 
         let mut conv2_vb = vb.pp("conv2");
-        let conv2_w = conv2_vb.take_tensor("weight")?;
-        let conv2_b = conv2_vb.take_tensor_optional("bias")?;
+        let conv2_w = conv2_vb.take_tensor_dequant("weight", DType::F32)?;
+        let conv2_b = conv2_vb
+            .take_tensor_optional("bias")?
+            .map(|b| normalize_conv_bias(b, hidden, "encoder.conv2.bias"))
+            .transpose()?;
         drop(conv2_vb);
         let conv2 = Conv1d::new(
             conv2_w,
@@ -247,8 +246,8 @@ impl<R: Runtime> WhisperEncoder<R> {
             false,
         );
 
-        // Learned positional embedding: [1, max_audio_len, hidden]
-        let pos_emb = vb.take_tensor("embed_positions.weight")?;
+        // Learned positional embedding: [max_audio_len, hidden]
+        let pos_emb = vb.take_tensor_dequant("embed_positions.weight", DType::F32)?;
         let position_embedding = Var::new(pos_emb, false);
 
         // Transformer layers
@@ -292,9 +291,16 @@ impl<R: Runtime> WhisperEncoder<R> {
             + NormalizationOps<R>
             + ConvOps<R>
             + ReduceOps<R>
-            + ShapeOps<R>,
-        R::Client:
-            TensorOps<R> + ScalarOps<R> + ConvOps<R> + ReduceOps<R> + BinaryOps<R> + ScalarOps<R>,
+            + ShapeOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>,
+        R::Client: TensorOps<R>
+            + ScalarOps<R>
+            + ConvOps<R>
+            + ReduceOps<R>
+            + BinaryOps<R>
+            + DequantOps<R>
+            + MatmulOps<R>,
     {
         // Conv stem: [B, num_mel_bins, audio_len] -> [B, hidden, seq_len]
         let x = self.conv1.forward_inference(client, mel)?;
@@ -331,5 +337,189 @@ impl<R: Runtime> WhisperEncoder<R> {
         let output = self.ln_post.forward(client, &hidden_var)?;
 
         Ok(output.tensor().clone())
+    }
+}
+
+/// Normalize 1D/2D/3D Whisper conv bias (`[C]`, `[1, C]`, `[C, 1]`, or
+/// `[1, C, 1]`) to 1D `[C]`.
+fn normalize_conv_bias<R: Runtime>(
+    bias: Tensor<R>,
+    expected_channels: usize,
+    name: &str,
+) -> Result<Tensor<R>> {
+    match bias.shape() {
+        [c] if *c == expected_channels => Ok(bias),
+        [1, c] | [c, 1] | [1, c, 1] if *c == expected_channels => bias
+            .contiguous()?
+            .reshape(&[expected_channels])
+            .map_err(Error::Numr),
+        other => Err(Error::ModelError {
+            reason: format!(
+                "{name}: expected bias shape [{expected_channels}] (or [1, {expected_channels}], [{expected_channels}, 1], [1, {expected_channels}, 1]), got {other:?}"
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::VarMap;
+    use crate::quant::QuantFormat;
+    use crate::quant::traits::QuantizeOps;
+    use numr::runtime::cpu::{CpuDevice, CpuRuntime};
+
+    fn cpu_setup() -> (numr::runtime::cpu::CpuClient, CpuDevice) {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+        (client, device)
+    }
+
+    #[test]
+    fn normalize_conv_bias_handles_1d_2d_3d_and_rejects_mismatch() {
+        let (_client, device) = cpu_setup();
+        let vals = [1.0f32, 2.0, 3.0, 4.0];
+
+        for shape in [&[4][..], &[1, 4][..], &[4, 1][..], &[1, 4, 1][..]] {
+            let t = Tensor::<CpuRuntime>::from_slice(&vals, shape, &device).unwrap();
+            let norm = normalize_conv_bias(t, 4, "conv1.bias").unwrap();
+            assert_eq!(norm.shape(), &[4]);
+            assert_eq!(norm.to_vec::<f32>(), vals);
+        }
+
+        let bad = Tensor::<CpuRuntime>::from_slice(&[0.0f32; 8], &[2, 4], &device).unwrap();
+        assert!(normalize_conv_bias(bad, 4, "conv1.bias").is_err());
+    }
+
+    #[test]
+    fn encoder_loads_2d_3d_conv_biases_and_dequants_quantized_conv1_and_pos_emb() {
+        let (client, device) = cpu_setup();
+        let hidden = 32usize;
+        let mel_bins = 32usize;
+        let max_pos = 8usize;
+        let cfg = AudioConfig {
+            encoder_type: "whisper".to_string(),
+            hidden_size: hidden,
+            num_layers: 1,
+            num_heads: 4,
+            num_mel_bins: mel_bins,
+            max_audio_len: max_pos * 2,
+            projector_type: "linear".to_string(),
+            vocab_size: 32,
+            decoder_layers: Some(1),
+            max_target_positions: 8,
+            intermediate_size: Some(hidden * 2),
+        };
+
+        let mut varmap = VarMap::<CpuRuntime>::new();
+        // Quantized conv1.weight [hidden, mel_bins, 3] (innermost dim 3 -> flatten? Wait: Q8_0 requires last dim % 32 == 0;
+        // test with [hidden, 3, 32] or conv1 [hidden, mel_bins, 1] — use kernel=32? No, QuantTensor::quantize works on last dim % 32 == 0,
+        // so test quantized conv1.weight with kernel_size=32? Wait: Conv1d supports any kernel size, and embed_positions [max_pos, 32] has last dim 32!)
+        // Use Q8_0 for conv1.weight with shape [hidden, 1, 32] (actually mel_bins=1, kernel=32 -> 1*32 divisible by 32)
+        // AND Q8_0 for embed_positions [max_pos, hidden=32].
+        let conv1_f32 = Tensor::<CpuRuntime>::from_slice(
+            &vec![0.05f32; hidden * mel_bins * 32],
+            &[hidden, mel_bins, 32],
+            &device,
+        )
+        .unwrap();
+        let conv1_q = client.quantize(&conv1_f32, QuantFormat::Q8_0).unwrap();
+        varmap.insert_quant("conv1.weight".into(), conv1_q);
+        // 2D [1, hidden] conv1.bias
+        varmap.insert(
+            "conv1.bias".into(),
+            Tensor::<CpuRuntime>::from_slice(&vec![0.1f32; hidden], &[1, hidden], &device).unwrap(),
+        );
+        // Dense conv2.weight + 3D [1, hidden, 1] conv2.bias
+        varmap.insert(
+            "conv2.weight".into(),
+            Tensor::<CpuRuntime>::from_slice(
+                &vec![0.02f32; hidden * hidden * 3],
+                &[hidden, hidden, 3],
+                &device,
+            )
+            .unwrap(),
+        );
+        varmap.insert(
+            "conv2.bias".into(),
+            Tensor::<CpuRuntime>::from_slice(&vec![-0.1f32; hidden], &[1, hidden, 1], &device)
+                .unwrap(),
+        );
+        // Quantized embed_positions [max_pos, hidden]
+        let pos_f32 = Tensor::<CpuRuntime>::from_slice(
+            &vec![0.03f32; max_pos * hidden],
+            &[max_pos, hidden],
+            &device,
+        )
+        .unwrap();
+        let pos_q = client.quantize(&pos_f32, QuantFormat::Q8_0).unwrap();
+        varmap.insert_quant("embed_positions.weight".into(), pos_q);
+
+        // Single encoder layer with quantized projections
+        let q_mat = |rows: usize, cols: usize| {
+            let t = Tensor::<CpuRuntime>::from_slice(
+                &vec![0.01f32; rows * cols],
+                &[rows, cols],
+                &device,
+            )
+            .unwrap();
+            client.quantize(&t, QuantFormat::Q8_0).unwrap()
+        };
+        for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+            varmap.insert_quant(
+                format!("layers.0.self_attn.{proj}.weight"),
+                q_mat(hidden, hidden),
+            );
+            varmap.insert(
+                format!("layers.0.self_attn.{proj}.bias"),
+                Tensor::<CpuRuntime>::from_slice(&vec![0.0f32; hidden], &[hidden], &device)
+                    .unwrap(),
+            );
+        }
+        varmap.insert_quant("layers.0.fc1.weight".into(), q_mat(hidden * 2, hidden));
+        varmap.insert(
+            "layers.0.fc1.bias".into(),
+            Tensor::<CpuRuntime>::from_slice(&vec![0.0f32; hidden * 2], &[hidden * 2], &device)
+                .unwrap(),
+        );
+        varmap.insert_quant("layers.0.fc2.weight".into(), q_mat(hidden, hidden * 2));
+        varmap.insert(
+            "layers.0.fc2.bias".into(),
+            Tensor::<CpuRuntime>::from_slice(&vec![0.0f32; hidden], &[hidden], &device).unwrap(),
+        );
+        for ln in [
+            "layers.0.self_attn_layer_norm",
+            "layers.0.final_layer_norm",
+            "layer_norm",
+        ] {
+            varmap.insert(
+                format!("{ln}.weight"),
+                Tensor::<CpuRuntime>::from_slice(&vec![1.0f32; hidden], &[hidden], &device)
+                    .unwrap(),
+            );
+            varmap.insert(
+                format!("{ln}.bias"),
+                Tensor::<CpuRuntime>::from_slice(&vec![0.0f32; hidden], &[hidden], &device)
+                    .unwrap(),
+            );
+        }
+
+        let mut vb = VarBuilder::new(&mut varmap, &device);
+        let encoder = WhisperEncoder::from_varbuilder(&mut vb, &cfg).expect("build encoder");
+        assert_eq!(encoder.conv1.weight().tensor().dtype(), DType::F32);
+        assert_eq!(encoder.conv1.bias().unwrap().tensor().shape(), &[hidden]);
+        assert_eq!(encoder.conv2.bias().unwrap().tensor().shape(), &[hidden]);
+        assert_eq!(encoder.position_embedding.tensor().dtype(), DType::F32);
+
+        // Run a forward pass through the quantized encoder.
+        let mel = Tensor::<CpuRuntime>::from_slice(
+            &vec![0.25f32; mel_bins * 36],
+            &[1, mel_bins, 36],
+            &device,
+        )
+        .unwrap();
+        let out = encoder.forward_inference(&client, &mel).expect("encode");
+        assert_eq!(out.shape()[0], 1);
+        assert_eq!(out.shape()[2], hidden);
     }
 }

@@ -21,7 +21,10 @@ use super::name_table::{GLOBAL_NAMES, LAYER_SUFFIXES, gguf_for, hf_for};
 /// (`general.architecture`).
 ///
 /// `Some("qwen35")` routes `blk.N.*` names through `map_qwen35_layer_suffix`
-/// first. Every other `arch`, and `None`, is [`gguf_to_hf_name`] unchanged.
+/// first. `Some("whisper")` and `None` map OpenAI / whisper.cpp `encoder.*`
+/// and `decoder.*` names to `model.{encoder,decoder}.*` while passing
+/// already-HF-named tensors through unchanged. Every other `arch` is
+/// [`gguf_to_hf_name`] unchanged.
 pub fn gguf_to_hf_name_for_arch(arch: Option<&str>, name: &str) -> String {
     if arch == Some("qwen35")
         && let Some((layer_num, suffix)) = split_layer_name(name)
@@ -29,7 +32,97 @@ pub fn gguf_to_hf_name_for_arch(arch: Option<&str>, name: &str) -> String {
     {
         return format!("model.layers.{layer_num}.{hf_suffix}");
     }
+    if matches!(arch, Some("whisper") | None)
+        && let Some(hf) = map_whisper_name(name)
+    {
+        return hf;
+    }
     gguf_to_hf_name(name)
+}
+
+/// Map an OpenAI / whisper.cpp tensor name (`encoder.*` / `decoder.*`) to its
+/// HuggingFace `WhisperForConditionalGeneration` equivalent (`model.*`).
+///
+/// Already-HF-named tensors (`model.encoder.*`, `model.decoder.*`) return
+/// `None` so callers pass them through unchanged.
+fn map_whisper_name(name: &str) -> Option<String> {
+    // Global (non-block) Whisper tensors.
+    let global = match name {
+        "encoder.conv1.weight" => Some("model.encoder.conv1.weight"),
+        "encoder.conv1.bias" => Some("model.encoder.conv1.bias"),
+        "encoder.conv2.weight" => Some("model.encoder.conv2.weight"),
+        "encoder.conv2.bias" => Some("model.encoder.conv2.bias"),
+        "encoder.positional_embedding" => Some("model.encoder.embed_positions.weight"),
+        "encoder.ln_post.weight" => Some("model.encoder.layer_norm.weight"),
+        "encoder.ln_post.bias" => Some("model.encoder.layer_norm.bias"),
+        "decoder.token_embedding.weight" => Some("model.decoder.embed_tokens.weight"),
+        "decoder.positional_embedding" => Some("model.decoder.embed_positions.weight"),
+        "decoder.ln.weight" => Some("model.decoder.layer_norm.weight"),
+        "decoder.ln.bias" => Some("model.decoder.layer_norm.bias"),
+        _ => None,
+    };
+    if let Some(hf) = global {
+        return Some(hf.to_string());
+    }
+
+    // Encoder blocks: `encoder.blocks.N.<suffix>` -> `model.encoder.layers.N.<hf_suffix>`
+    if let Some(rest) = name.strip_prefix("encoder.blocks.") {
+        let (layer_num, suffix) = split_numeric_block(rest)?;
+        let hf_suffix = map_whisper_block_suffix(suffix, false)?;
+        return Some(format!("model.encoder.layers.{layer_num}.{hf_suffix}"));
+    }
+
+    // Decoder blocks: `decoder.blocks.N.<suffix>` -> `model.decoder.layers.N.<hf_suffix>`
+    if let Some(rest) = name.strip_prefix("decoder.blocks.") {
+        let (layer_num, suffix) = split_numeric_block(rest)?;
+        let hf_suffix = map_whisper_block_suffix(suffix, true)?;
+        return Some(format!("model.decoder.layers.{layer_num}.{hf_suffix}"));
+    }
+
+    None
+}
+
+/// `N.suffix` -> `(N, suffix)` when `N` is a non-empty ASCII integer.
+fn split_numeric_block(rest: &str) -> Option<(&str, &str)> {
+    let (layer_num, suffix) = rest.split_once('.')?;
+    if layer_num.is_empty() || !layer_num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((layer_num, suffix))
+}
+
+/// Map a Whisper encoder or decoder block suffix from OpenAI / whisper.cpp
+/// naming to HuggingFace naming.
+fn map_whisper_block_suffix(suffix: &str, is_decoder: bool) -> Option<&'static str> {
+    Some(match suffix {
+        "attn_ln.weight" => "self_attn_layer_norm.weight",
+        "attn_ln.bias" => "self_attn_layer_norm.bias",
+        "attn.query.weight" => "self_attn.q_proj.weight",
+        "attn.query.bias" => "self_attn.q_proj.bias",
+        "attn.key.weight" => "self_attn.k_proj.weight",
+        "attn.key.bias" => "self_attn.k_proj.bias",
+        "attn.value.weight" => "self_attn.v_proj.weight",
+        "attn.value.bias" => "self_attn.v_proj.bias",
+        "attn.out.weight" => "self_attn.out_proj.weight",
+        "attn.out.bias" => "self_attn.out_proj.bias",
+        "mlp_ln.weight" => "final_layer_norm.weight",
+        "mlp_ln.bias" => "final_layer_norm.bias",
+        "mlp.0.weight" => "fc1.weight",
+        "mlp.0.bias" => "fc1.bias",
+        "mlp.2.weight" => "fc2.weight",
+        "mlp.2.bias" => "fc2.bias",
+        "cross_attn_ln.weight" if is_decoder => "encoder_attn_layer_norm.weight",
+        "cross_attn_ln.bias" if is_decoder => "encoder_attn_layer_norm.bias",
+        "cross_attn.query.weight" if is_decoder => "encoder_attn.q_proj.weight",
+        "cross_attn.query.bias" if is_decoder => "encoder_attn.q_proj.bias",
+        "cross_attn.key.weight" if is_decoder => "encoder_attn.k_proj.weight",
+        "cross_attn.key.bias" if is_decoder => "encoder_attn.k_proj.bias",
+        "cross_attn.value.weight" if is_decoder => "encoder_attn.v_proj.weight",
+        "cross_attn.value.bias" if is_decoder => "encoder_attn.v_proj.bias",
+        "cross_attn.out.weight" if is_decoder => "encoder_attn.out_proj.weight",
+        "cross_attn.out.bias" if is_decoder => "encoder_attn.out_proj.bias",
+        _ => return None,
+    })
 }
 
 /// `blk.N.suffix` -> `(N, suffix)`. `None` for any other shape.
@@ -451,6 +544,203 @@ mod tests {
         assert_eq!(
             gguf_to_hf_name("blk.0.unknown_suffix.weight"),
             "blk.0.unknown_suffix.weight"
+        );
+    }
+
+    #[test]
+    fn whisper_maps_global_and_block_names_for_whisper_and_none_arch() {
+        let cases = [
+            // Encoder globals
+            ("encoder.conv1.weight", "model.encoder.conv1.weight"),
+            ("encoder.conv1.bias", "model.encoder.conv1.bias"),
+            ("encoder.conv2.weight", "model.encoder.conv2.weight"),
+            ("encoder.conv2.bias", "model.encoder.conv2.bias"),
+            (
+                "encoder.positional_embedding",
+                "model.encoder.embed_positions.weight",
+            ),
+            ("encoder.ln_post.weight", "model.encoder.layer_norm.weight"),
+            ("encoder.ln_post.bias", "model.encoder.layer_norm.bias"),
+            // Encoder block
+            (
+                "encoder.blocks.0.attn_ln.weight",
+                "model.encoder.layers.0.self_attn_layer_norm.weight",
+            ),
+            (
+                "encoder.blocks.0.attn_ln.bias",
+                "model.encoder.layers.0.self_attn_layer_norm.bias",
+            ),
+            (
+                "encoder.blocks.3.attn.query.weight",
+                "model.encoder.layers.3.self_attn.q_proj.weight",
+            ),
+            (
+                "encoder.blocks.3.attn.query.bias",
+                "model.encoder.layers.3.self_attn.q_proj.bias",
+            ),
+            (
+                "encoder.blocks.3.attn.key.weight",
+                "model.encoder.layers.3.self_attn.k_proj.weight",
+            ),
+            (
+                "encoder.blocks.3.attn.value.weight",
+                "model.encoder.layers.3.self_attn.v_proj.weight",
+            ),
+            (
+                "encoder.blocks.3.attn.value.bias",
+                "model.encoder.layers.3.self_attn.v_proj.bias",
+            ),
+            (
+                "encoder.blocks.3.attn.out.weight",
+                "model.encoder.layers.3.self_attn.out_proj.weight",
+            ),
+            (
+                "encoder.blocks.3.attn.out.bias",
+                "model.encoder.layers.3.self_attn.out_proj.bias",
+            ),
+            (
+                "encoder.blocks.3.mlp_ln.weight",
+                "model.encoder.layers.3.final_layer_norm.weight",
+            ),
+            (
+                "encoder.blocks.3.mlp_ln.bias",
+                "model.encoder.layers.3.final_layer_norm.bias",
+            ),
+            (
+                "encoder.blocks.3.mlp.0.weight",
+                "model.encoder.layers.3.fc1.weight",
+            ),
+            (
+                "encoder.blocks.3.mlp.0.bias",
+                "model.encoder.layers.3.fc1.bias",
+            ),
+            (
+                "encoder.blocks.3.mlp.2.weight",
+                "model.encoder.layers.3.fc2.weight",
+            ),
+            (
+                "encoder.blocks.3.mlp.2.bias",
+                "model.encoder.layers.3.fc2.bias",
+            ),
+            // Decoder globals
+            (
+                "decoder.token_embedding.weight",
+                "model.decoder.embed_tokens.weight",
+            ),
+            (
+                "decoder.positional_embedding",
+                "model.decoder.embed_positions.weight",
+            ),
+            ("decoder.ln.weight", "model.decoder.layer_norm.weight"),
+            ("decoder.ln.bias", "model.decoder.layer_norm.bias"),
+            // Decoder block (self + cross + mlp)
+            (
+                "decoder.blocks.1.attn_ln.weight",
+                "model.decoder.layers.1.self_attn_layer_norm.weight",
+            ),
+            (
+                "decoder.blocks.1.attn.query.weight",
+                "model.decoder.layers.1.self_attn.q_proj.weight",
+            ),
+            (
+                "decoder.blocks.1.attn.key.weight",
+                "model.decoder.layers.1.self_attn.k_proj.weight",
+            ),
+            (
+                "decoder.blocks.1.attn.value.weight",
+                "model.decoder.layers.1.self_attn.v_proj.weight",
+            ),
+            (
+                "decoder.blocks.1.attn.out.weight",
+                "model.decoder.layers.1.self_attn.out_proj.weight",
+            ),
+            (
+                "decoder.blocks.1.cross_attn_ln.weight",
+                "model.decoder.layers.1.encoder_attn_layer_norm.weight",
+            ),
+            (
+                "decoder.blocks.1.cross_attn_ln.bias",
+                "model.decoder.layers.1.encoder_attn_layer_norm.bias",
+            ),
+            (
+                "decoder.blocks.1.cross_attn.query.weight",
+                "model.decoder.layers.1.encoder_attn.q_proj.weight",
+            ),
+            (
+                "decoder.blocks.1.cross_attn.query.bias",
+                "model.decoder.layers.1.encoder_attn.q_proj.bias",
+            ),
+            (
+                "decoder.blocks.1.cross_attn.key.weight",
+                "model.decoder.layers.1.encoder_attn.k_proj.weight",
+            ),
+            (
+                "decoder.blocks.1.cross_attn.value.weight",
+                "model.decoder.layers.1.encoder_attn.v_proj.weight",
+            ),
+            (
+                "decoder.blocks.1.cross_attn.value.bias",
+                "model.decoder.layers.1.encoder_attn.v_proj.bias",
+            ),
+            (
+                "decoder.blocks.1.cross_attn.out.weight",
+                "model.decoder.layers.1.encoder_attn.out_proj.weight",
+            ),
+            (
+                "decoder.blocks.1.cross_attn.out.bias",
+                "model.decoder.layers.1.encoder_attn.out_proj.bias",
+            ),
+            (
+                "decoder.blocks.1.mlp_ln.weight",
+                "model.decoder.layers.1.final_layer_norm.weight",
+            ),
+            (
+                "decoder.blocks.1.mlp.0.weight",
+                "model.decoder.layers.1.fc1.weight",
+            ),
+            (
+                "decoder.blocks.1.mlp.2.weight",
+                "model.decoder.layers.1.fc2.weight",
+            ),
+        ];
+
+        for arch in [Some("whisper"), None] {
+            for (gguf, expected_hf) in cases {
+                assert_eq!(
+                    gguf_to_hf_name_for_arch(arch, gguf),
+                    expected_hf,
+                    "arch={arch:?} name={gguf}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whisper_passes_hf_names_and_non_whisper_archs_through() {
+        let hf_names = [
+            "model.encoder.conv1.weight",
+            "model.encoder.layers.0.self_attn.q_proj.weight",
+            "model.decoder.embed_tokens.weight",
+            "model.decoder.layers.2.encoder_attn.v_proj.bias",
+        ];
+        for arch in [Some("whisper"), None] {
+            for name in hf_names {
+                assert_eq!(gguf_to_hf_name_for_arch(arch, name), name);
+            }
+            // Encoder blocks have no cross-attention; non-numeric block indices pass through.
+            assert_eq!(
+                gguf_to_hf_name_for_arch(arch, "encoder.blocks.0.cross_attn.query.weight"),
+                "encoder.blocks.0.cross_attn.query.weight"
+            );
+            assert_eq!(
+                gguf_to_hf_name_for_arch(arch, "encoder.blocks.x.attn_ln.weight"),
+                "encoder.blocks.x.attn_ln.weight"
+            );
+        }
+        // Non-whisper architectures do not rewrite encoder.*/decoder.* names.
+        assert_eq!(
+            gguf_to_hf_name_for_arch(Some("llama"), "encoder.conv1.weight"),
+            "encoder.conv1.weight"
         );
     }
 }

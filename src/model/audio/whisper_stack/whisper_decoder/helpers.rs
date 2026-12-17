@@ -1,7 +1,7 @@
 //! Shared loading and attention helpers for the Whisper decoder.
 
 use crate::error::{Error, Result};
-use crate::nn::{LayerNorm, Linear, VarBuilder};
+use crate::nn::{LayerNorm, MaybeQuantLinear, VarBuilder};
 use numr::dtype::DType;
 use numr::runtime::Runtime;
 use numr::tensor::Tensor;
@@ -16,34 +16,23 @@ pub(super) fn load_layernorm<R: Runtime>(
     Ok(LayerNorm::new(w, b, 1e-5, false))
 }
 
-type QkvOutLinears<R> = (Linear<R>, Linear<R>, Linear<R>, Linear<R>);
+type QkvOutLinears<R> = (
+    MaybeQuantLinear<R>,
+    MaybeQuantLinear<R>,
+    MaybeQuantLinear<R>,
+    MaybeQuantLinear<R>,
+);
 
 pub(super) fn load_attn<R: Runtime>(
     vb: &mut VarBuilder<'_, R>,
     prefix: &str,
 ) -> Result<QkvOutLinears<R>> {
     let mut attn_vb = vb.pp(prefix);
-    let q = Linear::new(
-        attn_vb.take_tensor("q_proj.weight")?,
-        attn_vb.take_tensor_optional("q_proj.bias")?,
-        false,
-    );
-    // Whisper's k_proj has no bias; use optional and accept either form.
-    let k = Linear::new(
-        attn_vb.take_tensor("k_proj.weight")?,
-        attn_vb.take_tensor_optional("k_proj.bias")?,
-        false,
-    );
-    let v = Linear::new(
-        attn_vb.take_tensor("v_proj.weight")?,
-        attn_vb.take_tensor_optional("v_proj.bias")?,
-        false,
-    );
-    let out = Linear::new(
-        attn_vb.take_tensor("out_proj.weight")?,
-        attn_vb.take_tensor_optional("out_proj.bias")?,
-        false,
-    );
+    let q = attn_vb.take_maybe_quant_linear("q_proj.weight", Some("q_proj.bias"))?;
+    // Whisper's k_proj has no bias; take_maybe_quant_linear accepts either form.
+    let k = attn_vb.take_maybe_quant_linear("k_proj.weight", Some("k_proj.bias"))?;
+    let v = attn_vb.take_maybe_quant_linear("v_proj.weight", Some("v_proj.bias"))?;
+    let out = attn_vb.take_maybe_quant_linear("out_proj.weight", Some("out_proj.bias"))?;
     Ok((q, k, v, out))
 }
 

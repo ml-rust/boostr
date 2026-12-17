@@ -8,10 +8,11 @@ use super::model::WhisperModel;
 use crate::error::{Error, Result};
 use crate::model::audio::whisper_decoder::CrossAttentionCapture;
 use crate::ops::KvCacheOps;
+use crate::quant::traits::{DequantOps, QuantMatmulOps};
 use numr::dtype::DType;
 use numr::ops::{
-    ActivationOps, BinaryOps, ConditionalOps, MatmulOps, NormalizationOps, ReduceOps, ScalarOps,
-    ShapeOps, TensorOps, UnaryOps,
+    ActivationOps, BinaryOps, ConditionalOps, IndexingOps, MatmulOps, NormalizationOps, ReduceOps,
+    ScalarOps, ShapeOps, TensorOps, TypeConversionOps, UnaryOps,
 };
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
@@ -88,9 +89,12 @@ impl<R: Runtime<DType = DType>> WhisperModel<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>
+            + IndexingOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>
+            + DequantOps<R>
             + KvCacheOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + DequantOps<R> + MatmulOps<R> + IndexingOps<R>,
     {
         self.generate_impl(client, encoder_out, start_tokens, options, None)
     }
@@ -126,9 +130,12 @@ impl<R: Runtime<DType = DType>> WhisperModel<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>
+            + IndexingOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>
+            + DequantOps<R>
             + KvCacheOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + DequantOps<R> + MatmulOps<R> + IndexingOps<R>,
     {
         let num_layers = self.decoder.num_layers();
         for &l in layers {
@@ -186,9 +193,12 @@ impl<R: Runtime<DType = DType>> WhisperModel<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>
+            + IndexingOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>
+            + DequantOps<R>
             + KvCacheOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + DequantOps<R> + MatmulOps<R> + IndexingOps<R>,
     {
         let batch = encoder_out.shape()[0];
         if batch != 1 {

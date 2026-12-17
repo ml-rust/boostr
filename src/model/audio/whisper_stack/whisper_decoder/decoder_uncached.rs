@@ -3,11 +3,12 @@
 
 use super::decoder::WhisperDecoder;
 use crate::error::{Error, Result};
+use crate::quant::traits::{DequantOps, QuantMatmulOps};
 use numr::autograd::Var;
 use numr::dtype::DType;
 use numr::ops::{
-    ActivationOps, BinaryOps, ConditionalOps, MatmulOps, NormalizationOps, ReduceOps, ScalarOps,
-    ShapeOps, TensorOps, UnaryOps,
+    ActivationOps, BinaryOps, ConditionalOps, IndexingOps, MatmulOps, NormalizationOps, ReduceOps,
+    ScalarOps, ShapeOps, TensorOps, TypeConversionOps, UnaryOps,
 };
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
@@ -39,8 +40,11 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
             + ShapeOps<R>
             + UnaryOps<R>
             + ConditionalOps<R>
-            + numr::ops::IndexingOps<R>,
-        R::Client: TensorOps<R> + ScalarOps<R>,
+            + IndexingOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>
+            + DequantOps<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + DequantOps<R> + MatmulOps<R> + IndexingOps<R>,
     {
         let shape = input_ids.shape();
         let batch = shape[0];
@@ -70,15 +74,10 @@ impl<R: Runtime<DType = DType>> WhisperDecoder<R> {
             hidden = layer.forward_inference(client, &hidden, encoder_out, true)?;
         }
 
-        // Final LN
+        // Final LN and tied logits head (`quant_matmul` when quantized).
         let normed = self.layer_norm.forward(client, &Var::new(hidden, false))?;
-        let hidden = normed.tensor().clone();
-
-        // Logits = hidden @ embed_tokens.weight.T: [B, T, hidden] @ [hidden, vocab].
-        // w_t stays a view so the matmul reads the weight transposed without a copy.
-        let w_t = self.tied_out_weight.transpose(0, 1).map_err(Error::Numr)?;
-        let logits = client.matmul(&hidden, &w_t).map_err(Error::Numr)?;
-        Ok(logits)
+        let logits = self.tied_out.forward(client, &normed)?;
+        Ok(logits.tensor().clone())
     }
 }
 

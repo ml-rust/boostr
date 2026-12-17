@@ -8,9 +8,13 @@ use super::cache::DecoderLayerCache;
 use super::helpers::reshape_heads;
 use super::layer::WhisperDecoderLayer;
 use crate::error::{Error, Result};
+use crate::quant::traits::{DequantOps, QuantMatmulOps};
 use numr::autograd::Var;
 use numr::dtype::DType;
-use numr::ops::{ActivationOps, BinaryOps, MatmulOps, ScalarOps, ShapeOps, TensorOps, UnaryOps};
+use numr::ops::{
+    ActivationOps, BinaryOps, MatmulOps, ScalarOps, ShapeOps, TensorOps, TypeConversionOps,
+    UnaryOps,
+};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
@@ -36,8 +40,10 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             + BinaryOps<R>
             + ActivationOps<R>
             + ShapeOps<R>
-            + UnaryOps<R>,
-        R::Client: TensorOps<R>,
+            + UnaryOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>,
+        R::Client: TensorOps<R> + DequantOps<R> + MatmulOps<R>,
     {
         let x_shape = x.shape();
         let batch = x_shape[0];
@@ -98,8 +104,10 @@ impl<R: Runtime<DType = DType>> WhisperDecoderLayer<R> {
             + BinaryOps<R>
             + ActivationOps<R>
             + ShapeOps<R>
-            + UnaryOps<R>,
-        R::Client: TensorOps<R>,
+            + UnaryOps<R>
+            + TypeConversionOps<R>
+            + QuantMatmulOps<R>,
+        R::Client: TensorOps<R> + DequantOps<R> + MatmulOps<R>,
     {
         let x_shape = x.shape();
         let batch = x_shape[0];

@@ -11,6 +11,17 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.14.0] - 2026-12-18
+
+### Added
+
+- Native Smart Turn v3 turn-completion scoring runs on CPU and WebGPU through an opt-in feature gate without external ONNX runtimes.
+- SafeTensors checkpoints in 32-bit, 16-bit, and bfloat16 precision load cleanly onto any supported runtime, including hosts without half-precision compute enabled.
+- Audio preprocessing for turn detection fits speech clips into an 8-second window, normalizes amplitude in double precision, and handles non-finite input samples safely.
+- The Whisper audio encoder compiles standalone without pulling in the text decoder or tokenizer, and reports its active numeric precision.
+
+---
+
 ## [0.13.0] - 2026-12-17
 
 ### Breaking

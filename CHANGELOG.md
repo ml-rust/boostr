@@ -48,7 +48,7 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.12.0] - 2026-11-29
 
-### Breaking
+### Changed
 
 - `numr`: Requires `numr 1.0` (with `cuda-raw-interop` and `wgpu-raw-interop` for GPU backends). Update callers to `numr 1.0`.
 

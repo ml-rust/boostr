@@ -88,6 +88,11 @@ impl<R: Runtime<DType = DType>> SmartTurn<R> {
         &self.config
     }
 
+    /// Weight dtype of the model encoder.
+    pub fn dtype(&self) -> DType {
+        self.encoder.dtype()
+    }
+
     /// Run inference on log-mel tensor `mel` with shape `[B, 80, 800]`.
     ///
     /// Returns turn-completion probabilities with shape `[B, 1]` in `[0.0, 1.0]`.
@@ -143,18 +148,30 @@ impl<R: Runtime<DType = DType>> SmartTurn<R> {
             });
         }
 
-        // [B, 80, 800] -> [B, 400, 384]
+        // [B, 80, 800] -> [B, T, D] (e.g. [B, 400, 384])
         let hidden_states = self.encoder.forward_inference(client, mel)?;
+        let hidden_shape = hidden_states.shape();
+        let batch = hidden_shape[0];
+        let seq_len = hidden_shape[1];
+        let hidden_dim = hidden_shape[2];
 
-        // Attention pooling over frames (dim 1)
+        // Attention pooling over frames: softmax(scores^T) @ hidden_states
         let pool_h = self
             .pool_fc1
             .forward(client, &Var::new(hidden_states.clone(), false))?;
         let pool_act = client.tanh(pool_h.tensor()).map_err(Error::Numr)?;
         let scores = self.pool_fc2.forward(client, &Var::new(pool_act, false))?;
-        let weights = client.softmax(scores.tensor(), 1).map_err(Error::Numr)?;
-        let weighted = client.mul(&hidden_states, &weights).map_err(Error::Numr)?;
-        let pooled = client.sum(&weighted, &[1], false).map_err(Error::Numr)?;
+        let scores_b1t = scores
+            .tensor()
+            .reshape(&[batch, 1, seq_len])
+            .map_err(Error::Numr)?;
+        let weights_b1t = client.softmax(&scores_b1t, -1).map_err(Error::Numr)?;
+        let pooled_b1d = client
+            .matmul(&weights_b1t, &hidden_states)
+            .map_err(Error::Numr)?;
+        let pooled = pooled_b1d
+            .reshape(&[batch, hidden_dim])
+            .map_err(Error::Numr)?;
 
         // Classifier head: Linear -> LayerNorm -> GELU -> Linear -> GELU -> Linear -> Sigmoid
         let h1 = self.cls_fc1.forward(client, &Var::new(pooled, false))?;
@@ -203,6 +220,15 @@ impl<R: Runtime<DType = DType>> SmartTurn<R> {
         }
         let probs = self.forward_mel(client, mel)?;
         scalar_f32(client, &probs)
+    }
+}
+
+impl<R: Runtime<DType = DType>> std::fmt::Debug for SmartTurn<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmartTurn")
+            .field("config", &self.config)
+            .field("dtype", &self.dtype())
+            .finish_non_exhaustive()
     }
 }
 
@@ -294,7 +320,7 @@ pub(super) mod tests {
     use crate::test_utils::cpu_setup;
     use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 
-    pub(super) fn tiny_config() -> SmartTurnConfig {
+    pub(in crate::model::audio::smart_turn) fn tiny_config() -> SmartTurnConfig {
         SmartTurnConfig {
             d_model: 16,
             num_heads: 2,
@@ -469,6 +495,8 @@ pub(super) mod tests {
         let mut map = synthetic_varmap(&cfg, "encoder.", false, &device);
         let mut vb = VarBuilder::new(&mut map, &device);
         let model = SmartTurn::from_varbuilder(&mut vb, &cfg).expect("build model");
+        assert_eq!(model.dtype(), DType::F32);
+        assert!(format!("{model:?}").contains("SmartTurn"));
 
         let mel_1 = Tensor::<CpuRuntime>::from_slice(
             &det_f32(cfg.num_mel_bins * cfg.max_frames, 77),
@@ -484,20 +512,34 @@ pub(super) mod tests {
         assert!((0.0..=1.0).contains(&p1), "probability out of range: {p1}");
         assert_eq!(p1, p2, "predict_probability must be deterministic");
 
+        let mel_2_data = det_f32(2 * cfg.num_mel_bins * cfg.max_frames, 99);
+        let frame_elems = cfg.num_mel_bins * cfg.max_frames;
         let mel_2 = Tensor::<CpuRuntime>::from_slice(
-            &det_f32(2 * cfg.num_mel_bins * cfg.max_frames, 99),
+            &mel_2_data,
             &[2, cfg.num_mel_bins, cfg.max_frames],
             &device,
         )
         .expect("mel_2");
         let out_2 = model.forward_mel(&client, &mel_2).expect("forward_mel B=2");
         assert_eq!(out_2.shape(), &[2, 1]);
-        assert!(
-            out_2
-                .to_vec::<f32>()
-                .iter()
-                .all(|v| (0.0..=1.0).contains(v))
-        );
+        let out_2_vals = out_2.to_vec::<f32>();
+        assert!(out_2_vals.iter().all(|v| (0.0..=1.0).contains(v)));
+        for (idx, chunk) in mel_2_data.chunks_exact(frame_elems).enumerate() {
+            let single = Tensor::<CpuRuntime>::from_slice(
+                chunk,
+                &[1, cfg.num_mel_bins, cfg.max_frames],
+                &device,
+            )
+            .expect("single mel");
+            let single_p = model
+                .predict_probability(&client, &single)
+                .expect("single prob");
+            assert!(
+                (out_2_vals[idx] - single_p).abs() < 1e-5,
+                "batched output[{idx}]={} drifted from single={single_p}",
+                out_2_vals[idx]
+            );
+        }
 
         let err = model
             .predict_probability(&client, &mel_2)
@@ -556,5 +598,11 @@ pub(super) mod tests {
         };
         assert!(matches!(err, Error::ModelError { .. }));
         assert!(err.to_string().contains("pool_attention.2.bias"), "{err}");
+    }
+
+    #[test]
+    fn smart_turn_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SmartTurn<CpuRuntime>>();
     }
 }

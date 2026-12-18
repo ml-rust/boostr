@@ -205,6 +205,11 @@ pub struct WhisperEncoder<R: Runtime> {
 }
 
 impl<R: Runtime<DType = DType>> WhisperEncoder<R> {
+    /// Weight dtype of the encoder stem.
+    pub fn dtype(&self) -> DType {
+        self.conv1.weight().tensor().dtype()
+    }
+
     /// Load from a VarBuilder and AudioConfig.
     pub fn from_varbuilder(vb: &mut VarBuilder<'_, R>, config: &AudioConfig) -> Result<Self>
     where
@@ -216,7 +221,7 @@ impl<R: Runtime<DType = DType>> WhisperEncoder<R> {
         let conv1_w = conv1_vb.take_tensor_dequant("weight", DType::F32)?;
         let conv1_b = conv1_vb
             .take_tensor_optional("bias")?
-            .map(|b| normalize_conv_bias(b, hidden, "encoder.conv1.bias"))
+            .map(|b| normalize_conv_bias(b, hidden, &conv1_vb.full_name("bias")))
             .transpose()?;
         drop(conv1_vb);
         let conv1 = Conv1d::new(
@@ -233,7 +238,7 @@ impl<R: Runtime<DType = DType>> WhisperEncoder<R> {
         let conv2_w = conv2_vb.take_tensor_dequant("weight", DType::F32)?;
         let conv2_b = conv2_vb
             .take_tensor_optional("bias")?
-            .map(|b| normalize_conv_bias(b, hidden, "encoder.conv2.bias"))
+            .map(|b| normalize_conv_bias(b, hidden, &conv2_vb.full_name("bias")))
             .transpose()?;
         drop(conv2_vb);
         let conv2 = Conv1d::new(
@@ -506,6 +511,7 @@ mod tests {
 
         let mut vb = VarBuilder::new(&mut varmap, &device);
         let encoder = WhisperEncoder::from_varbuilder(&mut vb, &cfg).expect("build encoder");
+        assert_eq!(encoder.dtype(), DType::F32);
         assert_eq!(encoder.conv1.weight().tensor().dtype(), DType::F32);
         assert_eq!(encoder.conv1.bias().unwrap().tensor().shape(), &[hidden]);
         assert_eq!(encoder.conv2.bias().unwrap().tensor().shape(), &[hidden]);

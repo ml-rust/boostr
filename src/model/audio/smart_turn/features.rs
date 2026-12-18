@@ -15,27 +15,42 @@ pub const SMART_TURN_SAMPLE_RATE: u32 = 16_000;
 /// Fixed 8-second input window length in samples (`128_000`).
 pub const SMART_TURN_WINDOW_SAMPLES: usize = 128_000;
 
+#[inline]
+fn sanitize_sample(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
 /// Fit `samples` to `target_samples`.
 ///
 /// Left-pads with `0.0` when shorter, or keeps the trailing `target_samples`
-/// when longer.
+/// when longer. Maps non-finite (`NaN` / `Inf`) samples to `0.0`.
 pub fn fit_window(samples: &[f32], target_samples: usize) -> Vec<f32> {
     if samples.len() >= target_samples {
-        return samples[samples.len() - target_samples..].to_vec();
+        return samples[samples.len() - target_samples..]
+            .iter()
+            .copied()
+            .map(sanitize_sample)
+            .collect();
     }
     let mut out = vec![0.0f32; target_samples];
     let pad = target_samples - samples.len();
-    out[pad..].copy_from_slice(samples);
+    for (dst, &src) in out[pad..].iter_mut().zip(samples) {
+        *dst = sanitize_sample(src);
+    }
     out
 }
 
 fn waveform_mean_and_denom(samples: &[f32]) -> (f64, f64) {
     let n = samples.len() as f64;
-    let mean = samples.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+    let mean = samples
+        .iter()
+        .map(|&x| f64::from(sanitize_sample(x)))
+        .sum::<f64>()
+        / n;
     let var = samples
         .iter()
         .map(|&x| {
-            let diff = f64::from(x) - mean;
+            let diff = f64::from(sanitize_sample(x)) - mean;
             diff * diff
         })
         .sum::<f64>()
@@ -49,12 +64,12 @@ fn normalize_in_place_f64(samples: &mut [f32]) {
     }
     let (mean, denom) = waveform_mean_and_denom(samples);
     for x in samples.iter_mut() {
-        *x = ((f64::from(*x) - mean) / denom) as f32;
+        *x = ((f64::from(sanitize_sample(*x)) - mean) / denom) as f32;
     }
 }
 
 /// Normalize `samples` in `f64` as `(x - mean) / sqrt(var + 1e-7)`, then cast
-/// to `f32`.
+/// to `f32`. Non-finite inputs are treated as `0.0`.
 pub fn normalize_waveform_f64(samples: &[f32]) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
@@ -62,7 +77,7 @@ pub fn normalize_waveform_f64(samples: &[f32]) -> Vec<f32> {
     let (mean, denom) = waveform_mean_and_denom(samples);
     samples
         .iter()
-        .map(|&x| ((f64::from(x) - mean) / denom) as f32)
+        .map(|&x| ((f64::from(sanitize_sample(x)) - mean) / denom) as f32)
         .collect()
 }
 
@@ -108,6 +123,15 @@ impl SmartTurnFeatureExtractor {
         }
         let frames = mel.len() / bins;
         Tensor::<R>::from_slice(&mel, &[1, bins, frames], device).map_err(Error::Numr)
+    }
+}
+
+impl std::fmt::Debug for SmartTurnFeatureExtractor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmartTurnFeatureExtractor")
+            .field("sample_rate", &self.frontend.sample_rate())
+            .field("options", self.frontend.options())
+            .finish()
     }
 }
 
@@ -179,5 +203,46 @@ mod tests {
             .expect("extract tensor");
         assert_eq!(tensor.shape(), &[1, 80, 800]);
         assert_eq!(tensor.dtype(), DType::F32);
+    }
+
+    #[test]
+    fn non_finite_samples_are_sanitized_to_finite_mel() {
+        assert_eq!(
+            fit_window(&[f32::NAN, 1.0, f32::INFINITY, f32::NEG_INFINITY], 6),
+            vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            fit_window(&[f32::NAN, 1.0, f32::INFINITY, -2.0, f32::NEG_INFINITY], 3),
+            vec![0.0, -2.0, 0.0]
+        );
+
+        let mixed = [f32::NAN, 1.0, f32::INFINITY, -1.0, f32::NEG_INFINITY];
+        let normed = normalize_waveform_f64(&mixed);
+        assert_eq!(normed.len(), mixed.len());
+        assert!(normed.iter().all(|v| v.is_finite()));
+
+        let fx = SmartTurnFeatureExtractor::new().expect("feature extractor");
+        let only_bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let mut with_sine: Vec<f32> = (0..16_000)
+            .map(|i| (i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 16_000.0).sin() * 0.25)
+            .collect();
+        with_sine[0] = f32::NAN;
+        with_sine[500] = f32::INFINITY;
+        with_sine[1000] = f32::NEG_INFINITY;
+
+        for clip in [&only_bad[..], &with_sine[..]] {
+            let mel = fx.extract(clip).expect("extract mel with non-finite");
+            assert_eq!(mel.len(), 80 * 800);
+            assert!(mel.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn feature_extractor_debug_and_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SmartTurnFeatureExtractor>();
+
+        let fx = SmartTurnFeatureExtractor::new().expect("feature extractor");
+        assert!(format!("{fx:?}").contains("SmartTurnFeatureExtractor"));
     }
 }

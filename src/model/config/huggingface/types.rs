@@ -231,7 +231,12 @@ pub struct HuggingFaceRopeScaling {
 
 impl HuggingFaceConfig {
     pub fn from_json(content: &str) -> Result<Self> {
-        serde_json::from_str(content).map_err(|e| Error::ModelError {
+        let value: serde_json::Value =
+            serde_json::from_str(content).map_err(|e| Error::ModelError {
+                reason: format!("Failed to parse HuggingFace config: {e}"),
+            })?;
+        let normalized = unwrap_qwen3_vl_text_config(value);
+        serde_json::from_value(normalized).map_err(|e| Error::ModelError {
             reason: format!("Failed to parse HuggingFace config: {e}"),
         })
     }
@@ -241,5 +246,127 @@ impl HuggingFaceConfig {
             reason: format!("IO error: {e}"),
         })?;
         Self::from_json(&content)
+    }
+}
+
+/// Unwrap nested `text_config` for HuggingFace `qwen3_vl` /
+/// `Qwen3VLForConditionalGeneration` configs while preserving `model_type`,
+/// `architectures`, and top-level RoPE / tying fields. Omits `vision_config`
+/// so `to_universal()` routes the text backbone cleanly to `LoadedModel::Llama`.
+fn unwrap_qwen3_vl_text_config(value: serde_json::Value) -> serde_json::Value {
+    let is_qwen3_vl = value
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|mt| {
+            let lower = mt.to_lowercase();
+            lower == "qwen3_vl" || lower == "qwen3vl"
+        })
+        || value
+            .get("architectures")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|arch| {
+                let lower = arch.to_lowercase();
+                lower.contains("qwen3_vl") || lower.contains("qwen3vl")
+            });
+
+    if !is_qwen3_vl {
+        return value;
+    }
+    let Some(text_cfg) = value
+        .get("text_config")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return value;
+    };
+
+    let mut merged = text_cfg.clone();
+    merged.insert(
+        "model_type".to_string(),
+        serde_json::Value::String("qwen3_vl".to_string()),
+    );
+    if let Some(archs) = value.get("architectures") {
+        merged.insert("architectures".to_string(), archs.clone());
+    }
+    for key in [
+        "rope_scaling",
+        "rope_parameters",
+        "mrope_section",
+        "mrope_interleaved",
+        "tie_word_embeddings",
+    ] {
+        let missing = merged.get(key).is_none_or(serde_json::Value::is_null);
+        if missing
+            && let Some(top_val) = value.get(key)
+            && !top_val.is_null()
+        {
+            merged.insert(key.to_string(), top_val.clone());
+        }
+    }
+    merged.remove("vision_config");
+    serde_json::Value::Object(merged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen3_vl_nested_text_config_unwraps_cleanly() {
+        let json = r#"{
+            "architectures": ["Qwen3VLForConditionalGeneration"],
+            "model_type": "qwen3_vl",
+            "tie_word_embeddings": false,
+            "rope_scaling": {
+                "rope_type": "default",
+                "mrope_interleaved": true,
+                "mrope_section": [24, 20, 20]
+            },
+            "text_config": {
+                "model_type": "qwen3_vl_text",
+                "vocab_size": 151936,
+                "hidden_size": 2560,
+                "intermediate_size": 9728,
+                "num_hidden_layers": 36,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "max_position_embeddings": 262144,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 5000000.0
+            },
+            "vision_config": {
+                "depth": 27,
+                "hidden_size": 1152,
+                "intermediate_size": 4304,
+                "num_heads": 16,
+                "out_hidden_size": 2560,
+                "patch_size": 16,
+                "spatial_merge_size": 2,
+                "deepstack_visual_indexes": [8, 16, 24]
+            }
+        }"#;
+
+        let hf = HuggingFaceConfig::from_json(json).unwrap();
+        assert_eq!(hf.model_type.as_deref(), Some("qwen3_vl"));
+        assert_eq!(
+            hf.architectures.as_deref(),
+            Some(["Qwen3VLForConditionalGeneration".to_string()].as_slice())
+        );
+
+        let uc = hf.to_universal().unwrap();
+        assert_eq!(uc.model_type, "qwen3_vl");
+        assert_eq!(uc.vocab_size, 151936);
+        assert_eq!(uc.hidden_size, 2560);
+        assert_eq!(uc.num_layers, 36);
+        assert_eq!(uc.intermediate_size, Some(9728));
+        assert!(uc.vision.is_none());
+
+        let attn = uc.attention.as_ref().unwrap();
+        assert_eq!(attn.num_heads, 32);
+        assert_eq!(attn.num_kv_heads, Some(8));
+        assert_eq!(attn.head_dim, Some(128));
+        assert_eq!(attn.rope_sections, Some([24, 20, 20, 0]));
     }
 }

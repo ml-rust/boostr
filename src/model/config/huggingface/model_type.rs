@@ -25,6 +25,8 @@ impl HuggingFaceConfig {
                 return "deepseek_v3".to_string();
             } else if arch_lower.contains("llava") {
                 return "llava".to_string();
+            } else if arch_lower.contains("qwen3_vl") || arch_lower.contains("qwen3vl") {
+                return "qwen3_vl".to_string();
             } else if arch_lower.contains("qwen_vl") || arch_lower.contains("qwenvl") {
                 return "qwen_vl".to_string();
             } else if arch_lower.contains("llama") {
@@ -236,6 +238,14 @@ mod tests {
         assert_eq!(
             config_with_arch("LlavaForConditionalGeneration").infer_model_type(),
             "llava"
+        );
+    }
+
+    #[test]
+    fn arch_fallback_qwen3_vl() {
+        assert_eq!(
+            config_with_arch("Qwen3VLForConditionalGeneration").infer_model_type(),
+            "qwen3_vl"
         );
     }
 

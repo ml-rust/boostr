@@ -126,6 +126,8 @@ clap = ["audio"]
 # Smart Turn v3 turn-detection classifier (8 s Whisper-tiny encoder + attention
 # pooling + MLP head).
 smart-turn = ["audio"]
+# Moonshine v2 Streaming ASR (raw-audio 50 Hz frontend, encoder, decoder).
+moonshine = ["audio"]
 
 # spaCy's CNN part-of-speech tagger (`model::text::spacy_tagger`): the
 # `tok2vec` + `tagger` network of `en_core_web_sm`. Text only; implies no
@@ -200,6 +202,7 @@ features = [
   "vits",
   "clap",
   "smart-turn",
+  "moonshine",
   "spacy-tagger",
   "super-resolution",
   "f16",

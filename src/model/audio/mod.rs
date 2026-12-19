@@ -9,6 +9,8 @@ pub mod clap;
 #[cfg(feature = "kokoro")]
 pub mod kokoro;
 pub mod mel;
+#[cfg(feature = "moonshine")]
+pub mod moonshine;
 #[cfg(feature = "neucodec")]
 pub mod neucodec;
 pub mod phoneme_vocab;

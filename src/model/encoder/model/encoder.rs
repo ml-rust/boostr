@@ -35,6 +35,10 @@ pub struct Encoder<R: Runtime> {
     pub(in crate::model::encoder) pooling: Pooling,
     /// Row 0 of `token_types.weight` as `[1, hidden_size]` (NomicBert only).
     pub(in crate::model::encoder) token_type_embed: Option<Tensor<R>>,
+    /// Full token-type (segment) embedding table `[type_vocab_size, hidden_size]`
+    /// for multi-segment cross-encoder inference (`segment 0` query, `segment 1` doc).
+    /// `None` when absent or single-row.
+    pub(in crate::model::encoder) token_type_table: Option<Embedding<R>>,
     /// Final RMSNorm applied to all token hidden states before pooling
     /// (Gemma/Qwen3). `None` for BERT/XLM-R/NomicBert.
     pub(in crate::model::encoder) output_norm: Option<RmsNorm<R>>,

@@ -29,6 +29,35 @@ impl<R: Runtime<DType = DType>> Encoder<R> {
         C: EncoderClient<R>,
         R::Client: TensorOps<R> + ScalarOps<R> + IndexingOps<R> + DequantOps<R>,
     {
+        self.encode_inference_with_pos_and_types(
+            client,
+            input_ids,
+            pos_ids,
+            attention_mask,
+            None,
+            span_masks,
+        )
+    }
+
+    /// Inference-only forward with pre-computed position IDs, optional
+    /// per-token segment (`token_type_ids`) tensor `[B, S]`, and span masks.
+    ///
+    /// When `token_type_ids` is `Some` and the encoder holds a multi-row
+    /// `token_type_table`, per-token segment embeddings are looked up and added.
+    /// Otherwise, row 0 (`token_type_embed`) is broadcast-added when present.
+    pub fn encode_inference_with_pos_and_types<C>(
+        &self,
+        client: &C,
+        input_ids: &Tensor<R>,
+        pos_ids: &Tensor<R>,
+        attention_mask: Option<&Tensor<R>>,
+        token_type_ids: Option<&Tensor<R>>,
+        span_masks: &SpanMasks<R>,
+    ) -> Result<Tensor<R>>
+    where
+        C: EncoderClient<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + IndexingOps<R> + DequantOps<R>,
+    {
         let tok_emb = self.token_embed.forward(client, input_ids)?;
 
         // Gemma: multiply token embeddings by sqrt(hidden_size) after lookup.
@@ -53,13 +82,24 @@ impl<R: Runtime<DType = DType>> Encoder<R> {
             var_add(&tok_emb, &pos_emb, client).map_err(Error::Numr)?
         };
 
-        // NomicBert: broadcast-add token_type row 0 (single-segment inference).
-        let tok_emb = if let Some(tte) = &self.token_type_embed {
-            let hidden_size = self.config.hidden_size;
-            let tte_3d = tte.reshape(&[1, 1, hidden_size]).map_err(Error::Numr)?;
-            var_add(&tok_emb, &Var::new(tte_3d, false), client).map_err(Error::Numr)?
-        } else {
-            tok_emb
+        // Token-type ("segment") embeddings: use full table lookup when
+        // `token_type_ids` is supplied (BERT cross-encoders: 0 = query, 1 = doc);
+        // otherwise broadcast row 0 (single-segment inference).
+        let tok_emb = match (
+            token_type_ids,
+            &self.token_type_table,
+            &self.token_type_embed,
+        ) {
+            (Some(tt_ids), Some(table), _) => {
+                let tt_emb = table.forward(client, tt_ids)?;
+                var_add(&tok_emb, &tt_emb, client).map_err(Error::Numr)?
+            }
+            (_, _, Some(tte)) => {
+                let hidden_size = self.config.hidden_size;
+                let tte_3d = tte.reshape(&[1, 1, hidden_size]).map_err(Error::Numr)?;
+                var_add(&tok_emb, &Var::new(tte_3d, false), client).map_err(Error::Numr)?
+            }
+            _ => tok_emb,
         };
 
         let normed = match &self.embed_norm {
@@ -107,6 +147,21 @@ impl<R: Runtime<DType = DType>> Encoder<R> {
         C: EncoderClient<R>,
         R::Client: TensorOps<R> + ScalarOps<R> + IndexingOps<R> + DequantOps<R>,
     {
+        self.encode_inference_with_token_types(client, input_ids, attention_mask, None)
+    }
+
+    /// Inference-only forward pass with optional per-token segment IDs `[B, S]`.
+    pub fn encode_inference_with_token_types<C>(
+        &self,
+        client: &C,
+        input_ids: &Tensor<R>,
+        attention_mask: Option<&Tensor<R>>,
+        token_type_ids: Option<&Tensor<R>>,
+    ) -> Result<Tensor<R>>
+    where
+        C: EncoderClient<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + IndexingOps<R> + DequantOps<R>,
+    {
         let shape = input_ids.shape().to_vec();
         let seq_len = *shape.last().ok_or_else(|| Error::ModelError {
             reason: "input_ids must have at least 1 dimension".into(),
@@ -115,7 +170,14 @@ impl<R: Runtime<DType = DType>> Encoder<R> {
         let pos_tensor = self.position_ids_tensor(input_ids, &shape, seq_len)?;
         let span_masks = SpanMasks::build(&self.config, seq_len, input_ids.device())?;
 
-        self.encode_inference_with_pos(client, input_ids, &pos_tensor, attention_mask, &span_masks)
+        self.encode_inference_with_pos_and_types(
+            client,
+            input_ids,
+            &pos_tensor,
+            attention_mask,
+            token_type_ids,
+            &span_masks,
+        )
     }
 
     /// Inference-only pooled embedding: token IDs → `[B, hidden_size]`.

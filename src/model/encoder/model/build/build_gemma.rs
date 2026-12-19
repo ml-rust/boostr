@@ -266,6 +266,7 @@ impl<R: Runtime<DType = DType>> Encoder<R> {
             layers,
             pooling,
             token_type_embed: None,
+            token_type_table: None,
             output_norm,
             #[cfg(feature = "cuda")]
             forward_cache: std::sync::Arc::new(

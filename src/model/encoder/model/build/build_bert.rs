@@ -39,8 +39,9 @@ impl<R: Runtime<DType = DType>> Encoder<R> {
         //
         // Optional: a checkpoint that carries no such table (some distills, and
         // the SafeTensors callers that share this constructor) simply has none.
-        let token_type_embed =
-            token_type_row0(get("embeddings.token_type_embeddings.weight").ok(), &config)?;
+        let raw_token_type = get("embeddings.token_type_embeddings.weight").ok();
+        let (token_type_embed, token_type_table) =
+            build_token_type_embeds(raw_token_type, &config)?;
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
@@ -124,6 +125,7 @@ impl<R: Runtime<DType = DType>> Encoder<R> {
             layers,
             pooling,
             token_type_embed,
+            token_type_table,
             output_norm: None,
             #[cfg(feature = "cuda")]
             forward_cache: std::sync::Arc::new(
@@ -256,9 +258,16 @@ impl<R: Runtime<DType = DType>> Encoder<R> {
             .ok()
             .map(|w| extract_f32(w, "embeddings.token_type_embeddings.weight"))
             .transpose()?;
-        let token_type_embed = token_type_row0(raw_token_type, &config)?
-            .map(maybe_cast)
-            .transpose()?;
+        let (token_type_embed, token_type_table) =
+            build_token_type_embeds(raw_token_type, &config)?;
+        let token_type_embed = token_type_embed.map(maybe_cast).transpose()?;
+        let token_type_table = match token_type_table {
+            Some(emb) => Some(Embedding::new(
+                maybe_cast(emb.weight().tensor().clone())?,
+                false,
+            )),
+            None => None,
+        };
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
@@ -383,6 +392,7 @@ impl<R: Runtime<DType = DType>> Encoder<R> {
             layers,
             pooling,
             token_type_embed,
+            token_type_table,
             output_norm: None,
             #[cfg(feature = "cuda")]
             forward_cache: std::sync::Arc::new(
@@ -392,17 +402,19 @@ impl<R: Runtime<DType = DType>> Encoder<R> {
     }
 }
 
-/// Extract row 0 of a token-type embedding table as a `[1, hidden_size]` tensor.
+type TokenTypeEmbeds<R> = (Option<Tensor<R>>, Option<Embedding<R>>);
+
+/// Extract row 0 (`[1, hidden_size]`) and, when the table carries at least two
+/// rows, keep the full `Embedding<R>` for multi-segment cross-encoder lookup.
 ///
-/// `None` in, `None` out: the table is genuinely absent for some checkpoints,
-/// and a zero stand-in would be indistinguishable from a real all-zero row
-/// while hiding a failed load.
-fn token_type_row0<R: Runtime<DType = DType>>(
+/// `None` in, `(None, None)` out: the table is genuinely absent for some
+/// checkpoints, and a zero stand-in would hide a failed load.
+fn build_token_type_embeds<R: Runtime<DType = DType>>(
     table: Option<Tensor<R>>,
     config: &EncoderConfig,
-) -> Result<Option<Tensor<R>>> {
+) -> Result<TokenTypeEmbeds<R>> {
     let Some(table) = table else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let hidden_size = config.hidden_size;
     let data: Vec<f32> = table.to_vec();
@@ -414,9 +426,12 @@ fn token_type_row0<R: Runtime<DType = DType>>(
             ),
         });
     }
-    Ok(Some(Tensor::<R>::from_slice(
-        &data[..hidden_size],
-        &[1, hidden_size],
-        table.device(),
-    )?))
+    let row0 = Tensor::<R>::from_slice(&data[..hidden_size], &[1, hidden_size], table.device())?;
+    let shape = table.shape();
+    let full = if shape.len() == 2 && shape[0] >= 2 && shape[1] == hidden_size {
+        Some(Embedding::new(table, false))
+    } else {
+        None
+    };
+    Ok((Some(row0), full))
 }

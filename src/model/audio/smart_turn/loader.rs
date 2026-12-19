@@ -1,4 +1,4 @@
-//! SafeTensors checkpoint loading for Smart Turn v3.
+//! SafeTensors and GGUF checkpoint loading for Smart Turn v3.
 
 use std::path::Path;
 
@@ -7,9 +7,10 @@ use super::model::SmartTurn;
 use crate::error::{Error, Result};
 use crate::format::safetensors::SafeTensors;
 use crate::nn::{VarBuilder, VarMap};
-use crate::quant::traits::DequantOps;
+use crate::quant::QuantFormat;
+use crate::quant::traits::{DequantOps, QuantizeOps};
 use numr::dtype::DType;
-use numr::ops::TypeConversionOps;
+use numr::ops::{ShapeOps, TypeConversionOps};
 use numr::runtime::Runtime;
 use numr::tensor::Tensor;
 
@@ -109,6 +110,110 @@ impl<R: Runtime<DType = DType>> SmartTurn<R> {
         let mut vb = VarBuilder::new(&mut varmap, device);
         Self::from_varbuilder(&mut vb, config)
     }
+
+    /// Load a Smart Turn v3 `.gguf` file using the default v3 config.
+    pub fn from_gguf<P: AsRef<Path>>(path: P, device: &R::Device) -> Result<Self>
+    where
+        R::Client: DequantOps<R> + ShapeOps<R>,
+    {
+        Self::from_gguf_with_config(path, device, &SmartTurnConfig::v3_default())
+    }
+
+    /// Load a Smart Turn `.gguf` file with an explicit [`SmartTurnConfig`].
+    pub fn from_gguf_with_config<P: AsRef<Path>>(
+        path: P,
+        device: &R::Device,
+        config: &SmartTurnConfig,
+    ) -> Result<Self>
+    where
+        R::Client: DequantOps<R> + ShapeOps<R>,
+    {
+        let mut varmap = VarMap::<R>::from_gguf(path, device)?;
+        let mut vb = VarBuilder::new(&mut varmap, device);
+        Self::from_varbuilder(&mut vb, config)
+    }
+
+    /// Load a Smart Turn v3 `.safetensors` file and quantize eligible 2D
+    /// encoder linear weights to `format`.
+    pub fn from_safetensors_quantized<P: AsRef<Path>, C: QuantizeOps<R>>(
+        path: P,
+        format: QuantFormat,
+        device: &R::Device,
+        client: &C,
+    ) -> Result<Self>
+    where
+        R::Client: DequantOps<R>,
+    {
+        Self::from_safetensors_quantized_with_config(
+            path,
+            format,
+            device,
+            client,
+            &SmartTurnConfig::v3_default(),
+        )
+    }
+
+    /// Load a Smart Turn `.safetensors` file with an explicit [`SmartTurnConfig`]
+    /// and quantize eligible 2D encoder linear weights to `format`.
+    ///
+    /// Quantizes `layers.*.weight` tensors (with or without an encoder prefix)
+    /// when `shape.len() == 2`, dtype is float, and `shape[0] > 0` and
+    /// `shape[1]` is a non-zero multiple of `format.block_size()`. LayerNorm,
+    /// conv, bias, positional embedding, pooling, and classifier tensors remain
+    /// unquantized. Requires `DType::F32` compute support on `R`.
+    pub fn from_safetensors_quantized_with_config<P: AsRef<Path>, C: QuantizeOps<R>>(
+        path: P,
+        format: QuantFormat,
+        device: &R::Device,
+        client: &C,
+        config: &SmartTurnConfig,
+    ) -> Result<Self>
+    where
+        R::Client: DequantOps<R>,
+    {
+        validate_compute_dtype::<R>(DType::F32)?;
+        let mut varmap = VarMap::<R>::from_safetensors(path, device)?;
+        quantize_encoder_linears(&mut varmap, format, client)?;
+        let mut vb = VarBuilder::new(&mut varmap, device);
+        Self::from_varbuilder(&mut vb, config)
+    }
+}
+
+fn should_quantize_tensor(name: &str, shape: &[usize], dtype: DType, block_size: usize) -> bool {
+    if !dtype.is_float() || shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
+        return false;
+    }
+    if !shape[1].is_multiple_of(block_size) || !name.ends_with(".weight") {
+        return false;
+    }
+    let is_encoder_layer = name.starts_with("layers.") || name.contains(".layers.");
+    is_encoder_layer && !name.contains("norm")
+}
+
+fn quantize_encoder_linears<R: Runtime<DType = DType>, C: QuantizeOps<R>>(
+    varmap: &mut VarMap<R>,
+    format: QuantFormat,
+    client: &C,
+) -> Result<()> {
+    let block_size = format.block_size();
+    let targets: Vec<String> = varmap
+        .iter()
+        .filter_map(|(name, weight)| {
+            let tensor = weight.as_tensor().ok()?;
+            if should_quantize_tensor(name, tensor.shape(), tensor.dtype(), block_size) {
+                Some(name.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    for name in targets {
+        let tensor = varmap.take_tensor(&name)?;
+        let quantized = client.quantize(&tensor, format)?;
+        varmap.insert_quant(name, quantized);
+    }
+    Ok(())
 }
 
 fn validate_compute_dtype<R: Runtime<DType = DType>>(dtype: DType) -> Result<()> {
@@ -330,5 +435,124 @@ mod tests {
             .predict_probability(&client, &mel)
             .expect("predict f16");
         assert!((prob_f16 - prob_f32).abs() < 0.05);
+    }
+
+    #[test]
+    fn from_safetensors_quantized_q8_0_matches_f32_baseline() {
+        let (client, device) = cpu_setup();
+        let cfg = SmartTurnConfig {
+            d_model: 32,
+            num_heads: 4,
+            num_layers: 1,
+            ffn_dim: 64,
+            num_mel_bins: 8,
+            max_frames: 16,
+            max_source_positions: 8,
+            pool_hidden_dim: 8,
+            classifier_hidden_1: 8,
+            classifier_hidden_2: 4,
+        };
+        let varmap = synthetic_varmap(&cfg, "encoder.", false, &device);
+        let mel = Tensor::<CpuRuntime>::from_slice(
+            &det_f32(cfg.num_mel_bins * cfg.max_frames, 42),
+            &[1, cfg.num_mel_bins, cfg.max_frames],
+            &device,
+        )
+        .expect("mel");
+
+        let f32_file = tempfile::NamedTempFile::new().expect("temp f32");
+        write_safetensors_from_varmap(f32_file.path(), &varmap, SaveDtype::F32);
+
+        let model_f32 =
+            SmartTurn::<CpuRuntime>::from_safetensors_with_config(f32_file.path(), &device, &cfg)
+                .expect("load f32");
+        let prob_f32 = model_f32
+            .predict_probability(&client, &mel)
+            .expect("predict f32");
+
+        let model_q8 = SmartTurn::<CpuRuntime>::from_safetensors_quantized_with_config(
+            f32_file.path(),
+            QuantFormat::Q8_0,
+            &device,
+            &client,
+            &cfg,
+        )
+        .expect("load q8_0");
+        assert_eq!(model_q8.config(), &cfg);
+        let prob_q8 = model_q8
+            .predict_probability(&client, &mel)
+            .expect("predict q8_0");
+        assert!(prob_q8.is_finite() && (0.0..=1.0).contains(&prob_q8));
+        assert!(
+            (prob_q8 - prob_f32).abs() < 0.05,
+            "q8_0 probability {prob_q8} drifted too far from f32 {prob_f32}"
+        );
+    }
+
+    #[test]
+    fn should_quantize_tensor_filters_non_encoder_and_unaligned_weights() {
+        assert!(should_quantize_tensor(
+            "encoder.layers.0.self_attn.q_proj.weight",
+            &[384, 384],
+            DType::F32,
+            32
+        ));
+        assert!(should_quantize_tensor(
+            "layers.0.fc1.weight",
+            &[1536, 384],
+            DType::F16,
+            32
+        ));
+        assert!(!should_quantize_tensor(
+            "encoder.layers.0.self_attn.q_proj.weight",
+            &[16, 16],
+            DType::F32,
+            32
+        ));
+        assert!(!should_quantize_tensor(
+            "encoder.layers.0.self_attn_layer_norm.weight",
+            &[384],
+            DType::F32,
+            32
+        ));
+        assert!(!should_quantize_tensor(
+            "encoder.conv1.weight",
+            &[384, 80, 3],
+            DType::F32,
+            32
+        ));
+        assert!(!should_quantize_tensor(
+            "encoder.layers.0.fc1.bias",
+            &[1536],
+            DType::F32,
+            32
+        ));
+        assert!(!should_quantize_tensor(
+            "classifier.0.weight",
+            &[256, 384],
+            DType::F32,
+            32
+        ));
+        assert!(!should_quantize_tensor(
+            "encoder.layers.0.self_attn.q_proj.weight",
+            &[0, 384],
+            DType::F32,
+            32
+        ));
+    }
+
+    #[test]
+    fn from_gguf_missing_file_returns_error() {
+        let (_client, device) = cpu_setup();
+        let err =
+            SmartTurn::<CpuRuntime>::from_gguf("/nonexistent/smart-turn-missing.gguf", &device);
+        assert!(err.is_err());
+        let cfg = tiny_config();
+        let err_cfg = SmartTurn::<CpuRuntime>::from_gguf_with_config(
+            "/nonexistent/smart-turn-missing.gguf",
+            &device,
+            &cfg,
+        );
+        assert!(err_cfg.is_err());
     }
 }

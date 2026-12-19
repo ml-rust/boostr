@@ -166,11 +166,11 @@ impl<R: Runtime<DType = numr::dtype::DType>> Llama<R> {
             hidden = h;
             prev_mlp_out = Some(mlp_out);
 
-            if let Some((ds_layers, idx_expanded, n_vis)) = &deepstack_state
-                && let Some(ds_feat) = ds_layers.get(i)
+            if let Some(ds) = &deepstack_state
+                && let Some(ds_feat) = ds.layers.get(i)
             {
                 let updated =
-                    inject_deepstack(client, hidden.tensor(), ds_feat, idx_expanded, *n_vis)?;
+                    inject_deepstack(client, hidden.tensor(), ds_feat, &ds.idx_expanded, ds.n_vis)?;
                 hidden = numr::autograd::Var::new(updated, false);
             }
         }
@@ -184,13 +184,19 @@ impl<R: Runtime<DType = numr::dtype::DType>> Llama<R> {
     }
 }
 
+struct PreparedDeepstack<'a, R: Runtime> {
+    layers: &'a [Tensor<R>],
+    idx_expanded: Tensor<R>,
+    n_vis: usize,
+}
+
 /// Validate DeepStack inputs and pre-expand `vis_indices` (`[n_vis]`) once to
 /// `[B, n_vis, H]` before the decoder layer loop.
 fn prepare_deepstack<'a, R: Runtime<DType = numr::dtype::DType>>(
     embeds: &Tensor<R>,
     ds_layers: &'a [Tensor<R>],
     vis_indices: &Tensor<R>,
-) -> Result<Option<(&'a [Tensor<R>], Tensor<R>, usize)>> {
+) -> Result<Option<PreparedDeepstack<'a, R>>> {
     let h_shape = embeds.shape();
     if h_shape.len() != 3 {
         return Err(Error::InvalidArgument {
@@ -222,7 +228,11 @@ fn prepare_deepstack<'a, R: Runtime<DType = numr::dtype::DType>>(
         .reshape(&[1, n_vis, 1])?
         .broadcast_to(&target)?
         .contiguous()?;
-    Ok(Some((ds_layers, idx_expanded, n_vis)))
+    Ok(Some(PreparedDeepstack {
+        layers: ds_layers,
+        idx_expanded,
+        n_vis,
+    }))
 }
 
 /// Scatter-add `ds_feat` (`[n_vis, H]`) into `hidden` (`[B, S, H]`) using the

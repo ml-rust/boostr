@@ -11,9 +11,15 @@
 //!     --query-prefix "Represent this sentence for searching relevant passages: " \
 //!     --threshold 0.70 \
 //!     --iters 50
+//!
+//! Or benchmark a static embedding directory (`model.safetensors` + `tokenizer.json`):
+//!   cargo run --release --example encoder_retrieval_bench -- \
+//!     --static-dir /path/to/potion-retrieval-32M \
+//!     --threshold 0.50 \
+//!     --iters 50
 
 use boostr::format::Gguf;
-use boostr::model::encoder::{EmbedPrefixes, EmbeddingPipeline, Pooling};
+use boostr::model::encoder::{EmbedPrefixes, EmbeddingPipeline, Pooling, StaticEmbeddingPipeline};
 use numr::runtime::Runtime;
 use numr::runtime::cpu::CpuRuntime;
 use std::path::PathBuf;
@@ -156,8 +162,42 @@ const EVAL_CASES: [EvalCase; 16] = [
     },
 ];
 
+enum ModelSource {
+    Gguf(PathBuf),
+    StaticDir(PathBuf),
+}
+
+enum BenchEmbedder {
+    Encoder(Box<EmbeddingPipeline<CpuRuntime>>),
+    Static(Box<StaticEmbeddingPipeline<CpuRuntime>>),
+}
+
+impl BenchEmbedder {
+    fn embed_query(
+        &self,
+        client: &numr::runtime::cpu::CpuClient,
+        query: &str,
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        match self {
+            Self::Encoder(p) => Ok(p.embed_query(client, query)?),
+            Self::Static(p) => Ok(p.embed_query(client, query)?),
+        }
+    }
+
+    fn embed_passages(
+        &self,
+        client: &numr::runtime::cpu::CpuClient,
+        passages: &[&str],
+    ) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
+        match self {
+            Self::Encoder(p) => Ok(p.embed_passages(client, passages)?),
+            Self::Static(p) => Ok(p.embed_passages(client, passages)?),
+        }
+    }
+}
+
 struct Args {
-    model: PathBuf,
+    source: ModelSource,
     query_prefix: Option<String>,
     pooling: Option<Pooling>,
     threshold: f32,
@@ -175,6 +215,7 @@ fn parse_pooling(raw: &str) -> Result<Pooling, Box<dyn std::error::Error>> {
 
 fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
     let mut model: Option<PathBuf> = None;
+    let mut static_dir: Option<PathBuf> = None;
     let mut query_prefix: Option<String> = None;
     let mut pooling: Option<Pooling> = None;
     let mut threshold: f32 = 0.70;
@@ -186,6 +227,10 @@ fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
             "--model" => {
                 let val = args.next().ok_or("missing value for --model")?;
                 model = Some(PathBuf::from(val));
+            }
+            "--static-dir" => {
+                let val = args.next().ok_or("missing value for --static-dir")?;
+                static_dir = Some(PathBuf::from(val));
             }
             "--query-prefix" => {
                 let val = args.next().ok_or("missing value for --query-prefix")?;
@@ -212,12 +257,22 @@ fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
         }
     }
 
-    let model = model
-        .or_else(|| std::env::var_os("BOOSTR_MODELS_DIR").map(PathBuf::from))
-        .ok_or("missing --model <path.gguf> (or BOOSTR_MODELS_DIR env var)")?;
+    let source = match (model, static_dir) {
+        (Some(_), Some(_)) => {
+            return Err("cannot specify both --model and --static-dir".into());
+        }
+        (Some(path), None) => ModelSource::Gguf(path),
+        (None, Some(dir)) => ModelSource::StaticDir(dir),
+        (None, None) => {
+            let env_path = std::env::var_os("BOOSTR_MODELS_DIR")
+                .map(PathBuf::from)
+                .ok_or("missing --model <path.gguf> or --static-dir <dir> (or BOOSTR_MODELS_DIR env var)")?;
+            ModelSource::Gguf(env_path)
+        }
+    };
 
     Ok(Args {
-        model,
+        source,
         query_prefix,
         pooling,
         threshold,
@@ -253,18 +308,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = <CpuRuntime as Runtime>::Device::default();
     let client = CpuRuntime::default_client(&device);
 
-    let mut gguf = Gguf::open(&args.model)?;
-    let mut pipeline = EmbeddingPipeline::<CpuRuntime>::from_gguf(&mut gguf, device)?;
-    if let Some(pooling) = args.pooling {
-        pipeline = pipeline.with_pooling(pooling);
-    }
-    if let Some(prefix) = args.query_prefix {
-        pipeline = pipeline.with_prefixes(EmbedPrefixes::query_only(prefix));
-    }
-
-    println!("model: {}", args.model.display());
-    println!("pooling: {:?}", pipeline.pooling());
-    println!("query_prefix: {:?}", pipeline.prefixes().query);
+    let pipeline = match &args.source {
+        ModelSource::Gguf(model_path) => {
+            let mut gguf = Gguf::open(model_path)?;
+            let mut p = EmbeddingPipeline::<CpuRuntime>::from_gguf(&mut gguf, device)?;
+            if let Some(pooling) = args.pooling {
+                p = p.with_pooling(pooling);
+            }
+            if let Some(prefix) = &args.query_prefix {
+                p = p.with_prefixes(EmbedPrefixes::query_only(prefix.clone()));
+            }
+            println!("model: {}", model_path.display());
+            println!("pooling: {:?}", p.pooling());
+            println!("query_prefix: {:?}", p.prefixes().query);
+            BenchEmbedder::Encoder(Box::new(p))
+        }
+        ModelSource::StaticDir(dir) => {
+            let mut p = StaticEmbeddingPipeline::<CpuRuntime>::from_dir(dir, device)?;
+            if let Some(prefix) = &args.query_prefix {
+                p = p.with_prefixes(EmbedPrefixes::query_only(prefix.clone()));
+            }
+            println!("static_dir: {}", dir.display());
+            println!(
+                "dim: {} vocab_size: {} dtype: {:?}",
+                p.dim(),
+                p.vocab_size(),
+                p.dtype()
+            );
+            println!("normalize: {}", p.config().normalize);
+            println!("query_prefix: {:?}", p.prefixes().query);
+            BenchEmbedder::Static(Box::new(p))
+        }
+    };
     println!("candidates: {}", CANDIDATES.len());
 
     // Pre-encode and L2-normalize candidate cache.

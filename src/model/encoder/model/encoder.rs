@@ -96,6 +96,11 @@ impl<R: Runtime> Encoder<R> {
         self.pooling
     }
 
+    /// Overrides the pooling strategy used by this encoder.
+    pub fn set_pooling(&mut self, pooling: Pooling) {
+        self.pooling = pooling;
+    }
+
     /// Returns the number of distinct `(batch, seq_len)` shapes captured into
     /// CUDA graphs since this encoder was constructed.
     #[cfg(feature = "cuda")]

@@ -13,4 +13,4 @@ mod embed;
 mod load;
 mod varlen;
 
-pub use embed::EmbeddingPipeline;
+pub use embed::{EmbedPrefixes, EmbeddingPipeline};

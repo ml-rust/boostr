@@ -1,14 +1,53 @@
 //! Pipeline state, special-token wrapping, and single-text embedding.
 
 use super::super::config::EncoderConfig;
-use super::super::model::{Encoder, EncoderClient};
-use crate::error::Result;
+use super::super::model::{Encoder, EncoderClient, Pooling};
+use crate::error::{Error, Result};
 use crate::quant::traits::DequantOps;
 use numr::dtype::DType;
 use numr::ops::{IndexingOps, ScalarOps, TensorOps};
 use numr::runtime::Runtime;
 use numr::tensor::Tensor;
 use splintr::AnyTokenizer;
+use std::borrow::Cow;
+
+/// Optional instruction prefixes prepended before tokenization.
+///
+/// Retrieval encoders often expect a query prefix (and optionally a passage
+/// prefix) to separate asymmetric search roles. Both default to `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmbedPrefixes {
+    pub query: Option<String>,
+    pub passage: Option<String>,
+}
+
+impl EmbedPrefixes {
+    /// Construct prefixes for both queries and passages.
+    pub fn new(query: Option<String>, passage: Option<String>) -> Self {
+        Self { query, passage }
+    }
+
+    /// Construct a query-only prefix, leaving passages unprefixed.
+    pub fn query_only(prefix: impl Into<String>) -> Self {
+        Self {
+            query: Some(prefix.into()),
+            passage: None,
+        }
+    }
+}
+
+/// Prepend `prefix` to `text` without allocating when `prefix` is `None`.
+pub(super) fn apply_prefix<'a>(prefix: Option<&str>, text: &'a str) -> Cow<'a, str> {
+    match prefix {
+        Some(p) if !p.is_empty() => {
+            let mut out = String::with_capacity(p.len() + text.len());
+            out.push_str(p);
+            out.push_str(text);
+            Cow::Owned(out)
+        }
+        _ => Cow::Borrowed(text),
+    }
+}
 
 /// End-to-end text → embedding pipeline.
 ///
@@ -23,6 +62,7 @@ pub struct EmbeddingPipeline<R: Runtime> {
     pub(super) encoder: Encoder<R>,
     pub(super) tokenizer: AnyTokenizer,
     pub(super) device: R::Device,
+    pub(super) prefixes: EmbedPrefixes,
 }
 
 impl<R: Runtime<DType = DType>> EmbeddingPipeline<R> {
@@ -32,7 +72,43 @@ impl<R: Runtime<DType = DType>> EmbeddingPipeline<R> {
             encoder,
             tokenizer,
             device,
+            prefixes: EmbedPrefixes::default(),
         }
+    }
+
+    /// Replace both query and passage prefixes.
+    pub fn with_prefixes(mut self, prefixes: EmbedPrefixes) -> Self {
+        self.prefixes = prefixes;
+        self
+    }
+
+    /// Set the prefix prepended by [`Self::embed_query`] and [`Self::embed_queries`].
+    pub fn with_query_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefixes.query = Some(prefix.into());
+        self
+    }
+
+    /// Set the prefix prepended by [`Self::embed_passage`] and [`Self::embed_passages`].
+    pub fn with_passage_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefixes.passage = Some(prefix.into());
+        self
+    }
+
+    /// Override the encoder's pooling strategy.
+    pub fn with_pooling(mut self, pooling: Pooling) -> Self {
+        self.encoder.set_pooling(pooling);
+        self
+    }
+
+    /// Check that the encoder uses `expected` pooling, returning an error on mismatch.
+    pub fn assert_pooling(self, expected: Pooling) -> Result<Self> {
+        let actual = self.encoder.pooling();
+        if actual != expected {
+            return Err(Error::ModelError {
+                reason: format!("expected pooling {expected:?}, got {actual:?}"),
+            });
+        }
+        Ok(self)
     }
 
     /// Wrap a freshly-encoded sequence in the model's `[CLS]` / `[SEP]` tokens
@@ -55,9 +131,8 @@ impl<R: Runtime<DType = DType>> EmbeddingPipeline<R> {
     ///
     /// Truncation happens AFTER reserving the template's slots, so the result is
     /// never longer than `max_seq` and never loses its trailing `[SEP]`.
-    pub(super) fn wrap_special_tokens(&self, ids: Vec<u32>, max_seq: usize) -> Vec<u32> {
+    pub(super) fn wrap_special_tokens(&self, mut ids: Vec<u32>, max_seq: usize) -> Vec<u32> {
         let policy = self.tokenizer.policy();
-        let mut ids = ids;
         ids.truncate(max_seq.saturating_sub(policy.single_overhead()));
         policy.apply_single(ids)
     }
@@ -71,12 +146,42 @@ impl<R: Runtime<DType = DType>> EmbeddingPipeline<R> {
         let max_seq = self.encoder.config().max_position_embeddings;
         let token_ids = self.wrap_special_tokens(self.tokenizer.encode_raw(text), max_seq);
         let seq_len = token_ids.len();
-        let input: Vec<i64> = token_ids.into_iter().map(|t| t as i64).collect();
+        let input: Vec<i64> = token_ids.into_iter().map(i64::from).collect();
         let input_tensor = Tensor::<R>::from_slice(&input, &[1, seq_len], &self.device)?;
 
         // Single input: no padding, no mask needed.
         let embedding = self.encoder.embed_inference(client, &input_tensor, None)?;
         Ok(embedding.to_vec())
+    }
+
+    /// Embed a query string, prepending `prefixes.query` when configured.
+    pub fn embed_query<C>(&self, client: &C, query: &str) -> Result<Vec<f32>>
+    where
+        C: EncoderClient<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + IndexingOps<R> + DequantOps<R>,
+    {
+        let text = apply_prefix(self.prefixes.query.as_deref(), query);
+        self.embed_text(client, text.as_ref())
+    }
+
+    /// Embed a passage string, prepending `prefixes.passage` when configured.
+    pub fn embed_passage<C>(&self, client: &C, passage: &str) -> Result<Vec<f32>>
+    where
+        C: EncoderClient<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + IndexingOps<R> + DequantOps<R>,
+    {
+        let text = apply_prefix(self.prefixes.passage.as_deref(), passage);
+        self.embed_text(client, text.as_ref())
+    }
+
+    /// Returns the configured query and passage prefixes.
+    pub fn prefixes(&self) -> &EmbedPrefixes {
+        &self.prefixes
+    }
+
+    /// Returns the encoder's active pooling strategy.
+    pub fn pooling(&self) -> Pooling {
+        self.encoder.pooling()
     }
 
     /// Returns a reference to the underlying encoder model.
@@ -294,5 +399,146 @@ pub(super) mod tests {
         // And the whole path still runs end to end at exactly max_seq.
         let emb = pipeline.embed_text(&client, &long_text).unwrap();
         assert_eq!(emb.len(), 8);
+    }
+
+    /// Build a CPU pipeline with non-constant per-token and per-position rows
+    /// across the hidden dimension so LayerNorm preserves distinct representations
+    /// for different tokens and positions.
+    fn make_pipeline_with_varied_embeddings()
+    -> (EmbeddingPipeline<CpuRuntime>, numr::runtime::cpu::CpuClient) {
+        let (client, device) = cpu_setup();
+        let tokenizer = splintr::from_pretrained("cl100k_base").unwrap();
+        let vocab_size = tokenizer.vocab_size();
+        let max_pos = 64usize;
+        let hidden = 8usize;
+
+        let config = EncoderConfig {
+            vocab_size,
+            hidden_size: hidden,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            intermediate_size: 16,
+            max_position_embeddings: max_pos,
+            ..Default::default()
+        };
+
+        let mut word_emb = vec![0.0f32; vocab_size * hidden];
+        for tok in 0..vocab_size {
+            let scale = ((tok % 17) + 1) as f32 * 0.05;
+            for dim in 0..hidden {
+                word_emb[tok * hidden + dim] = scale * ((dim as f32) - 3.5);
+            }
+        }
+        let mut pos_emb = vec![0.0f32; max_pos * hidden];
+        for pos in 0..max_pos {
+            let sign = if pos % 2 == 0 { 1.0 } else { -1.0 };
+            for dim in 0..hidden {
+                pos_emb[pos * hidden + dim] =
+                    sign * ((pos + 1) as f32) * ((dim as f32) - 3.5) * 0.03;
+            }
+        }
+
+        let d = &device;
+        let encoder = Encoder::from_weights(config, Pooling::Mean, |name| match name {
+            "embeddings.word_embeddings.weight" => {
+                Ok(Tensor::from_slice(&word_emb, &[vocab_size, hidden], d).unwrap())
+            }
+            "embeddings.position_embeddings.weight" => {
+                Ok(Tensor::from_slice(&pos_emb, &[max_pos, hidden], d).unwrap())
+            }
+            "embeddings.layer_norm.weight" => {
+                Ok(Tensor::from_slice(&[1.0f32; 8], &[8], d).unwrap())
+            }
+            "embeddings.layer_norm.bias" => Ok(Tensor::from_slice(&[0.0f32; 8], &[8], d).unwrap()),
+            n if n.ends_with("query.weight")
+                || n.ends_with("key.weight")
+                || n.ends_with("value.weight")
+                || n.ends_with("attention.output.dense.weight") =>
+            {
+                Ok(Tensor::from_slice(&vec![0.02f32; 8 * 8], &[8, 8], d).unwrap())
+            }
+            n if n.ends_with("query.bias")
+                || n.ends_with("key.bias")
+                || n.ends_with("value.bias")
+                || n.ends_with("attention.output.dense.bias")
+                || n.ends_with("output.dense.bias") =>
+            {
+                Ok(Tensor::from_slice(&[0.0f32; 8], &[8], d).unwrap())
+            }
+            n if n.ends_with("LayerNorm.weight") => {
+                Ok(Tensor::from_slice(&[1.0f32; 8], &[8], d).unwrap())
+            }
+            n if n.ends_with("LayerNorm.bias") => {
+                Ok(Tensor::from_slice(&[0.0f32; 8], &[8], d).unwrap())
+            }
+            n if n.ends_with("intermediate.dense.weight") => {
+                Ok(Tensor::from_slice(&vec![0.02f32; 16 * 8], &[16, 8], d).unwrap())
+            }
+            n if n.ends_with("intermediate.dense.bias") => {
+                Ok(Tensor::from_slice(&[0.0f32; 16], &[16], d).unwrap())
+            }
+            n if n.ends_with("output.dense.weight") => {
+                Ok(Tensor::from_slice(&vec![0.02f32; 8 * 16], &[8, 16], d).unwrap())
+            }
+            _ => Err(Error::ModelError {
+                reason: format!("unknown weight: {name}"),
+            }),
+        })
+        .unwrap();
+
+        (EmbeddingPipeline::new(encoder, tokenizer, device), client)
+    }
+
+    #[test]
+    fn embed_query_and_passage_apply_prefixes() {
+        let (pipeline, client) = make_pipeline_with_varied_embeddings();
+        let pipeline = pipeline
+            .with_query_prefix("query: ")
+            .with_passage_prefix("passage: ");
+
+        let raw = pipeline.embed_text(&client, "hello").unwrap();
+        let q = pipeline.embed_query(&client, "hello").unwrap();
+        let q_manual = pipeline.embed_text(&client, "query: hello").unwrap();
+        let p = pipeline.embed_passage(&client, "hello").unwrap();
+        let p_manual = pipeline.embed_text(&client, "passage: hello").unwrap();
+
+        assert_eq!(q, q_manual);
+        assert_eq!(p, p_manual);
+        assert_ne!(raw, q);
+    }
+
+    #[test]
+    fn with_prefixes_replaces_existing_values() {
+        let (pipeline, _client) = make_test_pipeline();
+        let pipeline = pipeline
+            .with_query_prefix("old: ")
+            .with_prefixes(EmbedPrefixes::query_only("search: "));
+        assert_eq!(pipeline.prefixes().query.as_deref(), Some("search: "));
+        assert_eq!(pipeline.prefixes().passage, None);
+    }
+
+    #[test]
+    fn with_pooling_overrides_encoder_pooling() {
+        let (pipeline, client) = make_pipeline_with_varied_embeddings();
+        assert_eq!(pipeline.pooling(), Pooling::Mean);
+        let mean_emb = pipeline.embed_text(&client, "hello world").unwrap();
+
+        let pipeline = pipeline.with_pooling(Pooling::Cls);
+        assert_eq!(pipeline.pooling(), Pooling::Cls);
+        let cls_emb = pipeline.embed_text(&client, "hello world").unwrap();
+
+        assert_ne!(mean_emb, cls_emb);
+    }
+
+    #[test]
+    fn assert_pooling_errors_on_mismatch() {
+        let (pipeline, _client) = make_test_pipeline();
+        assert!(pipeline.assert_pooling(Pooling::Cls).is_err());
+
+        let (pipeline, _client) = make_test_pipeline();
+        let ok = pipeline
+            .with_pooling(Pooling::Cls)
+            .assert_pooling(Pooling::Cls);
+        assert!(ok.is_ok());
     }
 }

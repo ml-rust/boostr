@@ -4,4 +4,4 @@ pub mod pipeline;
 
 pub use config::EncoderConfig;
 pub use model::{Encoder, EncoderClient, Pooling};
-pub use pipeline::EmbeddingPipeline;
+pub use pipeline::{EmbedPrefixes, EmbeddingPipeline};

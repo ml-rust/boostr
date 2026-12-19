@@ -2,7 +2,7 @@
 
 use super::super::config::{ArchFamily, DEFAULT_MAX_TOKENS_PER_FORWARD};
 use super::super::model::EncoderClient;
-use super::embed::EmbeddingPipeline;
+use super::embed::{EmbeddingPipeline, apply_prefix};
 use crate::error::Result;
 use crate::quant::traits::DequantOps;
 use numr::dtype::DType;
@@ -66,7 +66,7 @@ impl<R: Runtime<DType = DType>> EmbeddingPipeline<R> {
         // whose sliding window would actually bind at this batch's longest
         // sequence must take the padded path — which does mask — rather than
         // silently returning unwindowed results.
-        let longest = all_ids.iter().map(|ids| ids.len()).max().unwrap_or(0);
+        let longest = all_ids.iter().map(Vec::len).max().unwrap_or(0);
         let span_allows_varlen = cfg.varlen_span_is_unconstrained(longest);
 
         let use_varlen = match arch {
@@ -103,6 +103,45 @@ impl<R: Runtime<DType = DType>> EmbeddingPipeline<R> {
             result.append(&mut self.embed_padded_batch(client, &all_ids[range])?);
         }
         Ok(result)
+    }
+
+    /// Embed multiple query strings, prepending `prefixes.query` when configured.
+    pub fn embed_queries<C>(&self, client: &C, queries: &[&str]) -> Result<Vec<Vec<f32>>>
+    where
+        C: EncoderClient<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + IndexingOps<R> + DequantOps<R>,
+    {
+        self.embed_texts_with_prefix(client, self.prefixes.query.as_deref(), queries)
+    }
+
+    /// Embed multiple passage strings, prepending `prefixes.passage` when configured.
+    pub fn embed_passages<C>(&self, client: &C, passages: &[&str]) -> Result<Vec<Vec<f32>>>
+    where
+        C: EncoderClient<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + IndexingOps<R> + DequantOps<R>,
+    {
+        self.embed_texts_with_prefix(client, self.prefixes.passage.as_deref(), passages)
+    }
+
+    fn embed_texts_with_prefix<C>(
+        &self,
+        client: &C,
+        prefix: Option<&str>,
+        texts: &[&str],
+    ) -> Result<Vec<Vec<f32>>>
+    where
+        C: EncoderClient<R>,
+        R::Client: TensorOps<R> + ScalarOps<R> + IndexingOps<R> + DequantOps<R>,
+    {
+        let Some(p) = prefix.filter(|s| !s.is_empty()) else {
+            return self.embed_texts(client, texts);
+        };
+        let prefixed: Vec<String> = texts
+            .iter()
+            .map(|t| apply_prefix(Some(p), t).into_owned())
+            .collect();
+        let refs: Vec<&str> = prefixed.iter().map(String::as_str).collect();
+        self.embed_texts(client, &refs)
     }
 
     /// Embed one padded sub-batch → one `[hidden_size]` vector per row.
@@ -298,5 +337,37 @@ mod tests {
             max_diff < 1e-5,
             "pad contamination detected: max element-wise diff = {max_diff:.3e}"
         );
+    }
+
+    #[test]
+    fn embed_queries_and_passages_match_single() {
+        let (pipeline, client) = make_pipeline_with_distinct_positions();
+        let pipeline = pipeline
+            .with_query_prefix("query: ")
+            .with_passage_prefix("passage: ");
+
+        let queries = ["open file", "save document"];
+        let q_batch = pipeline.embed_queries(&client, &queries).unwrap();
+        for (i, q) in queries.iter().enumerate() {
+            let q_single = pipeline.embed_query(&client, q).unwrap();
+            let max_diff = q_batch[i]
+                .iter()
+                .zip(&q_single)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-5, "query {i} differs by {max_diff:.3e}");
+        }
+
+        let passages = ["File menu Open button", "Toolbar Save icon"];
+        let p_batch = pipeline.embed_passages(&client, &passages).unwrap();
+        for (i, p) in passages.iter().enumerate() {
+            let p_single = pipeline.embed_passage(&client, p).unwrap();
+            let max_diff = p_batch[i]
+                .iter()
+                .zip(&p_single)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-5, "passage {i} differs by {max_diff:.3e}");
+        }
     }
 }

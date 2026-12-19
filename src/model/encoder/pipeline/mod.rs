@@ -13,7 +13,9 @@ mod embed;
 mod load;
 mod rerank;
 mod rerank_load;
+mod static_embed;
 mod varlen;
 
 pub use embed::{EmbedPrefixes, EmbeddingPipeline};
 pub use rerank::{RerankResult, RerankerPipeline};
+pub use static_embed::{StaticEmbeddingConfig, StaticEmbeddingPipeline};

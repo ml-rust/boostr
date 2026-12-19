@@ -1,15 +1,13 @@
-//! SafeTensors checkpoint loader for the Moonshine v2 Streaming frontend and encoder.
+//! SafeTensors checkpoint loader for the Moonshine v2 Streaming frontend, encoder, decoder, and full model.
 //!
 //! Reads `config.json` and `model.safetensors` (or sharded
-//! `model.safetensors.index.json`) and loads `model.encoder.*`:
-//! - `model.encoder.embedder.comp.log_k`
-//! - `model.encoder.embedder.linear.weight`
-//! - `model.encoder.embedder.conv1.weight`
-//! - `model.encoder.embedder.conv1.bias`
-//! - `model.encoder.embedder.conv2.weight`
-//! - `model.encoder.embedder.conv2.bias`
+//! `model.safetensors.index.json`) and loads:
+//! - `model.encoder.embedder.{comp.log_k, linear.weight, conv1.{weight,bias}, conv2.{weight,bias}}`
 //! - `model.encoder.layers.{i}.{input_layernorm.gamma, post_attention_layernorm.gamma, self_attn.*, mlp.*}`
 //! - `model.encoder.final_norm.gamma`
+//! - `model.decoder.{embed_tokens.weight, pos_emb.weight, proj.weight?, norm.weight}`
+//! - `model.decoder.layers.{i}.{input_layernorm.weight, self_attn.*, post_attention_layernorm.weight, encoder_attn.*, final_layernorm.weight, mlp.*}`
+//! - `proj_out.weight` (when `tie_word_embeddings` is `false`)
 
 use std::path::Path;
 
@@ -20,11 +18,15 @@ use numr::tensor::Tensor;
 
 use crate::error::{Error, Result};
 use crate::model::audio::moonshine::config::{MoonshineConfig, MoonshineEncoderConfig};
+use crate::model::audio::moonshine::decoder::{
+    BiasFreeLayerNorm, MoonshineDecoder, MoonshineDecoderLayer, MoonshineDecoderLayerWeights,
+};
 use crate::model::audio::moonshine::encoder::{
     DEFAULT_LAYERNORM_EPS, MoonshineEncoder, MoonshineEncoderLayer, MoonshineEncoderLayerWeights,
     UnitOffsetLayerNorm,
 };
 use crate::model::audio::moonshine::frontend::{MoonshineFrontend, MoonshineFrontendWeights};
+use crate::model::audio::moonshine::model::MoonshineModel;
 use crate::nn::weight::Weight;
 use crate::nn::{VarBuilder, VarMap};
 
@@ -40,8 +42,16 @@ pub struct MoonshineEncoderCheckpoint<R: Runtime<DType = DType>> {
     pub config: MoonshineConfig,
 }
 
+/// Loaded full Moonshine v2 Streaming model paired with its parsed `config.json`.
+pub struct MoonshineModelCheckpoint<R: Runtime<DType = DType>> {
+    pub model: MoonshineModel<R>,
+    pub config: MoonshineConfig,
+}
+
 const EMBEDDER_PREFIX: &str = "model.encoder.embedder.";
 const ENCODER_PREFIX: &str = "model.encoder.";
+const DECODER_PREFIX: &str = "model.decoder.";
+const PROJ_OUT_KEY: &str = "proj_out.weight";
 
 type CastToDtype<'a, R> = (&'a dyn Fn(&Tensor<R>) -> Result<Tensor<R>>, DType);
 
@@ -232,6 +242,163 @@ impl<R: Runtime<DType = DType>> MoonshineEncoder<R> {
     }
 }
 
+impl<R: Runtime<DType = DType>> MoonshineDecoder<R> {
+    /// Build a [`MoonshineDecoder`] from a [`VarBuilder`] rooted at the
+    /// checkpoint's top-level namespace.
+    pub fn from_varbuilder(vb: &mut VarBuilder<'_, R>, config: &MoonshineConfig) -> Result<Self> {
+        let dec_cfg = config.decoder_config();
+        let mut dec_vb = vb.pp("model.decoder");
+        let embed_tokens = dec_vb.take_tensor("embed_tokens.weight")?;
+        let pos_emb = dec_vb.take_tensor("pos_emb.weight")?;
+        let proj_weight =
+            if config.encoder_hidden_size != config.hidden_size || dec_vb.contains("proj.weight") {
+                Some(dec_vb.take_tensor("proj.weight")?)
+            } else {
+                None
+            };
+
+        let mut layers = Vec::with_capacity(dec_cfg.num_hidden_layers);
+        for i in 0..dec_cfg.num_hidden_layers {
+            let mut layer_vb = vb.pp(&format!("model.decoder.layers.{i}"));
+            let input_layernorm_weight = layer_vb.take_tensor("input_layernorm.weight")?;
+
+            let mut self_vb = layer_vb.pp("self_attn");
+            let self_q_proj_weight = self_vb.take_tensor("q_proj.weight")?;
+            let self_k_proj_weight = self_vb.take_tensor("k_proj.weight")?;
+            let self_v_proj_weight = self_vb.take_tensor("v_proj.weight")?;
+            let self_o_proj_weight = self_vb.take_tensor("o_proj.weight")?;
+            let (self_q_proj_bias, self_k_proj_bias, self_v_proj_bias) = if dec_cfg.attention_bias {
+                (
+                    Some(self_vb.take_tensor("q_proj.bias")?),
+                    Some(self_vb.take_tensor("k_proj.bias")?),
+                    Some(self_vb.take_tensor("v_proj.bias")?),
+                )
+            } else {
+                (None, None, None)
+            };
+
+            let post_attention_layernorm_weight =
+                layer_vb.take_tensor("post_attention_layernorm.weight")?;
+
+            let mut enc_attn_vb = layer_vb.pp("encoder_attn");
+            let enc_q_proj_weight = enc_attn_vb.take_tensor("q_proj.weight")?;
+            let enc_k_proj_weight = enc_attn_vb.take_tensor("k_proj.weight")?;
+            let enc_v_proj_weight = enc_attn_vb.take_tensor("v_proj.weight")?;
+            let enc_o_proj_weight = enc_attn_vb.take_tensor("o_proj.weight")?;
+            let (enc_q_proj_bias, enc_k_proj_bias, enc_v_proj_bias) = if dec_cfg.attention_bias {
+                (
+                    Some(enc_attn_vb.take_tensor("q_proj.bias")?),
+                    Some(enc_attn_vb.take_tensor("k_proj.bias")?),
+                    Some(enc_attn_vb.take_tensor("v_proj.bias")?),
+                )
+            } else {
+                (None, None, None)
+            };
+
+            let final_layernorm_weight = layer_vb.take_tensor("final_layernorm.weight")?;
+
+            let mut mlp_vb = layer_vb.pp("mlp");
+            let fc1_weight = mlp_vb.take_tensor("fc1.weight")?;
+            let fc1_bias = mlp_vb.take_tensor("fc1.bias")?;
+            let fc2_weight = mlp_vb.take_tensor("fc2.weight")?;
+            let fc2_bias = mlp_vb.take_tensor("fc2.bias")?;
+
+            layers.push(MoonshineDecoderLayer::new(
+                MoonshineDecoderLayerWeights {
+                    input_layernorm_weight,
+                    self_q_proj_weight,
+                    self_q_proj_bias,
+                    self_k_proj_weight,
+                    self_k_proj_bias,
+                    self_v_proj_weight,
+                    self_v_proj_bias,
+                    self_o_proj_weight,
+                    post_attention_layernorm_weight,
+                    enc_q_proj_weight,
+                    enc_q_proj_bias,
+                    enc_k_proj_weight,
+                    enc_k_proj_bias,
+                    enc_v_proj_weight,
+                    enc_v_proj_bias,
+                    enc_o_proj_weight,
+                    final_layernorm_weight,
+                    fc1_weight,
+                    fc1_bias,
+                    fc2_weight,
+                    fc2_bias,
+                },
+                &dec_cfg,
+            )?);
+        }
+
+        let mut norm_vb = vb.pp("model.decoder");
+        let norm_weight = norm_vb.take_tensor("norm.weight")?;
+        let norm = BiasFreeLayerNorm::new(norm_weight, dec_cfg.hidden_size, DEFAULT_LAYERNORM_EPS)?;
+
+        Self::new(
+            embed_tokens,
+            pos_emb,
+            proj_weight,
+            layers,
+            norm,
+            config.encoder_hidden_size,
+            &dec_cfg,
+        )
+    }
+}
+
+impl<R: Runtime<DType = DType>> MoonshineModel<R> {
+    /// Build a full [`MoonshineModel`] from a [`VarBuilder`] rooted at the
+    /// checkpoint's top-level namespace.
+    pub fn from_varbuilder(vb: &mut VarBuilder<'_, R>, config: &MoonshineConfig) -> Result<Self> {
+        let encoder = MoonshineEncoder::from_varbuilder(vb, &config.encoder_config)?;
+        let decoder = MoonshineDecoder::from_varbuilder(vb, config)?;
+        let proj_out = if config.tie_word_embeddings && !vb.contains(PROJ_OUT_KEY) {
+            None
+        } else {
+            Some(vb.take_tensor(PROJ_OUT_KEY)?)
+        };
+        Self::new(encoder, decoder, proj_out, config.clone())
+    }
+
+    /// Load a full model from a checkpoint directory, keeping tensors in their stored dtype.
+    pub fn from_checkpoint<P: AsRef<Path>>(
+        dir: P,
+        device: &R::Device,
+    ) -> Result<MoonshineModelCheckpoint<R>> {
+        Self::load_checkpoint(dir.as_ref(), device, None)
+    }
+
+    /// Load a full model from a checkpoint directory, casting weights to `compute_dtype`.
+    pub fn from_checkpoint_with_dtype<P: AsRef<Path>, C: TypeConversionOps<R>>(
+        dir: P,
+        device: &R::Device,
+        client: &C,
+        compute_dtype: DType,
+    ) -> Result<MoonshineModelCheckpoint<R>> {
+        validate_compute_dtype::<R>(compute_dtype)?;
+        let cast = |t: &Tensor<R>| client.cast(t, compute_dtype).map_err(Error::Numr);
+        Self::load_checkpoint(dir.as_ref(), device, Some((&cast, compute_dtype)))
+    }
+
+    fn load_checkpoint(
+        dir: &Path,
+        device: &R::Device,
+        cast_to: Option<CastToDtype<'_, R>>,
+    ) -> Result<MoonshineModelCheckpoint<R>> {
+        let config = read_config(&dir.join("config.json"))?;
+        let mut varmap = load_safetensors_varmap::<R>(dir, device)?;
+        if let Some((cast, target)) = cast_to {
+            cast_prefixed_tensors(&mut varmap, ENCODER_PREFIX, cast, target)?;
+            cast_prefixed_tensors(&mut varmap, DECODER_PREFIX, cast, target)?;
+            cast_exact_tensor(&mut varmap, PROJ_OUT_KEY, cast, target)?;
+        }
+        let mut vb = VarBuilder::new(&mut varmap, device);
+        let model = Self::from_varbuilder(&mut vb, &config)?;
+        Ok(MoonshineModelCheckpoint { model, config })
+    }
+}
+
 fn cast_prefixed_tensors<R: Runtime<DType = DType>>(
     varmap: &mut VarMap<R>,
     prefix: &str,
@@ -244,15 +411,25 @@ fn cast_prefixed_tensors<R: Runtime<DType = DType>>(
         .map(str::to_string)
         .collect();
     for name in names {
-        let Ok(Weight::Standard(tensor)) = varmap.get(&name) else {
-            continue;
-        };
-        if tensor.dtype() == target {
-            continue;
-        }
-        let converted = cast(tensor)?;
-        varmap.insert(name, converted);
+        cast_exact_tensor(varmap, &name, cast, target)?;
     }
+    Ok(())
+}
+
+fn cast_exact_tensor<R: Runtime<DType = DType>>(
+    varmap: &mut VarMap<R>,
+    name: &str,
+    cast: &dyn Fn(&Tensor<R>) -> Result<Tensor<R>>,
+    target: DType,
+) -> Result<()> {
+    let Ok(Weight::Standard(tensor)) = varmap.get(name) else {
+        return Ok(());
+    };
+    if tensor.dtype() == target {
+        return Ok(());
+    }
+    let converted = cast(tensor)?;
+    varmap.insert(name.to_string(), converted);
     Ok(())
 }
 
@@ -456,5 +633,201 @@ mod tests {
         assert_eq!(enc.num_layers(), 1);
         assert_eq!(enc.hidden_size(), h);
         assert_eq!(enc.dtype(), DType::F32);
+    }
+
+    #[test]
+    fn varbuilder_loads_full_moonshine_model_keys() {
+        use crate::model::audio::moonshine::config::MoonshineRopeParameters;
+
+        let (_client, device) = cpu_setup();
+        let enc_h = 4usize;
+        let dec_h = 8usize;
+        let mid = enc_h * 2;
+        let enc_inter = enc_h * 2;
+        let dec_inter = dec_h * 2;
+        let vocab = 12usize;
+        let max_pos = 16usize;
+        let frame_len = 80usize;
+
+        let cfg = MoonshineConfig {
+            attention_bias: false,
+            attention_dropout: 0.0,
+            bos_token_id: 1,
+            decoder_start_token_id: 1,
+            eos_token_id: 2,
+            pad_token_id: 0,
+            encoder_hidden_size: enc_h,
+            ffn_mult: 2.0,
+            head_dim: 4,
+            hidden_act: "silu".to_string(),
+            hidden_size: dec_h,
+            intermediate_size: dec_inter,
+            is_encoder_decoder: true,
+            max_position_embeddings: max_pos,
+            model_type: "moonshine_streaming".to_string(),
+            num_attention_heads: 2,
+            num_hidden_layers: 1,
+            num_key_value_heads: 1,
+            pad_head_dim_to_multiple_of: None,
+            rope_parameters: MoonshineRopeParameters {
+                partial_rotary_factor: 0.5,
+                rope_theta: 10000.0,
+                rope_type: "default".to_string(),
+            },
+            tie_word_embeddings: false,
+            use_cache: true,
+            vocab_size: vocab,
+            encoder_config: MoonshineEncoderConfig {
+                attention_bias: false,
+                attention_dropout: 0.0,
+                frame_ms: 5.0,
+                head_dim: 4,
+                hidden_act: "gelu".to_string(),
+                hidden_size: enc_h,
+                intermediate_size: enc_inter,
+                max_position_embeddings: max_pos,
+                model_type: "moonshine_streaming_encoder".to_string(),
+                num_attention_heads: 1,
+                num_hidden_layers: 1,
+                num_key_value_heads: 1,
+                sample_rate: 16000,
+                sliding_windows: vec![[4, 2]],
+            },
+        };
+
+        let mut map = VarMap::<CpuRuntime>::new();
+        let z = |shape: &[usize]| Tensor::<CpuRuntime>::zeros(shape, DType::F32, &device).unwrap();
+
+        // Encoder
+        map.insert("model.encoder.embedder.comp.log_k".into(), z(&[1]));
+        map.insert(
+            "model.encoder.embedder.linear.weight".into(),
+            z(&[enc_h, frame_len]),
+        );
+        map.insert(
+            "model.encoder.embedder.conv1.weight".into(),
+            z(&[mid, enc_h, CONV_KERNEL_SIZE]),
+        );
+        map.insert("model.encoder.embedder.conv1.bias".into(), z(&[mid]));
+        map.insert(
+            "model.encoder.embedder.conv2.weight".into(),
+            z(&[enc_h, mid, CONV_KERNEL_SIZE]),
+        );
+        map.insert("model.encoder.embedder.conv2.bias".into(), z(&[enc_h]));
+        map.insert(
+            "model.encoder.layers.0.input_layernorm.gamma".into(),
+            z(&[enc_h]),
+        );
+        map.insert(
+            "model.encoder.layers.0.self_attn.q_proj.weight".into(),
+            z(&[enc_h, enc_h]),
+        );
+        map.insert(
+            "model.encoder.layers.0.self_attn.k_proj.weight".into(),
+            z(&[enc_h, enc_h]),
+        );
+        map.insert(
+            "model.encoder.layers.0.self_attn.v_proj.weight".into(),
+            z(&[enc_h, enc_h]),
+        );
+        map.insert(
+            "model.encoder.layers.0.self_attn.o_proj.weight".into(),
+            z(&[enc_h, enc_h]),
+        );
+        map.insert(
+            "model.encoder.layers.0.post_attention_layernorm.gamma".into(),
+            z(&[enc_h]),
+        );
+        map.insert(
+            "model.encoder.layers.0.mlp.fc1.weight".into(),
+            z(&[enc_inter, enc_h]),
+        );
+        map.insert(
+            "model.encoder.layers.0.mlp.fc1.bias".into(),
+            z(&[enc_inter]),
+        );
+        map.insert(
+            "model.encoder.layers.0.mlp.fc2.weight".into(),
+            z(&[enc_h, enc_inter]),
+        );
+        map.insert("model.encoder.layers.0.mlp.fc2.bias".into(), z(&[enc_h]));
+        map.insert("model.encoder.final_norm.gamma".into(), z(&[enc_h]));
+
+        // Decoder (GQA q_dim=8, kv_dim=4; enc_h=4 != dec_h=8 -> proj.weight)
+        map.insert(
+            "model.decoder.embed_tokens.weight".into(),
+            z(&[vocab, dec_h]),
+        );
+        map.insert("model.decoder.pos_emb.weight".into(), z(&[max_pos, enc_h]));
+        map.insert("model.decoder.proj.weight".into(), z(&[dec_h, enc_h]));
+        map.insert(
+            "model.decoder.layers.0.input_layernorm.weight".into(),
+            z(&[dec_h]),
+        );
+        map.insert(
+            "model.decoder.layers.0.self_attn.q_proj.weight".into(),
+            z(&[8, dec_h]),
+        );
+        map.insert(
+            "model.decoder.layers.0.self_attn.k_proj.weight".into(),
+            z(&[4, dec_h]),
+        );
+        map.insert(
+            "model.decoder.layers.0.self_attn.v_proj.weight".into(),
+            z(&[4, dec_h]),
+        );
+        map.insert(
+            "model.decoder.layers.0.self_attn.o_proj.weight".into(),
+            z(&[dec_h, 8]),
+        );
+        map.insert(
+            "model.decoder.layers.0.post_attention_layernorm.weight".into(),
+            z(&[dec_h]),
+        );
+        map.insert(
+            "model.decoder.layers.0.encoder_attn.q_proj.weight".into(),
+            z(&[8, dec_h]),
+        );
+        map.insert(
+            "model.decoder.layers.0.encoder_attn.k_proj.weight".into(),
+            z(&[4, dec_h]),
+        );
+        map.insert(
+            "model.decoder.layers.0.encoder_attn.v_proj.weight".into(),
+            z(&[4, dec_h]),
+        );
+        map.insert(
+            "model.decoder.layers.0.encoder_attn.o_proj.weight".into(),
+            z(&[dec_h, 8]),
+        );
+        map.insert(
+            "model.decoder.layers.0.final_layernorm.weight".into(),
+            z(&[dec_h]),
+        );
+        map.insert(
+            "model.decoder.layers.0.mlp.fc1.weight".into(),
+            z(&[2 * dec_inter, dec_h]),
+        );
+        map.insert(
+            "model.decoder.layers.0.mlp.fc1.bias".into(),
+            z(&[2 * dec_inter]),
+        );
+        map.insert(
+            "model.decoder.layers.0.mlp.fc2.weight".into(),
+            z(&[dec_h, dec_inter]),
+        );
+        map.insert("model.decoder.layers.0.mlp.fc2.bias".into(), z(&[dec_h]));
+        map.insert("model.decoder.norm.weight".into(), z(&[dec_h]));
+
+        // Untied output projection
+        map.insert("proj_out.weight".into(), z(&[vocab, dec_h]));
+
+        let mut vb = VarBuilder::new(&mut map, &device);
+        let model = MoonshineModel::from_varbuilder(&mut vb, &cfg).unwrap();
+        assert_eq!(model.encoder().num_layers(), 1);
+        assert_eq!(model.decoder().num_layers(), 1);
+        assert_eq!(model.decoder().hidden_size(), dec_h);
+        assert_eq!(model.decoder().encoder_hidden_size(), enc_h);
+        assert_eq!(model.dtype(), DType::F32);
     }
 }

@@ -120,7 +120,7 @@ impl EncoderActivation {
         }
     }
 
-    fn apply<R, C>(&self, client: &C, x: &Tensor<R>) -> Result<Tensor<R>>
+    pub(super) fn apply<R, C>(&self, client: &C, x: &Tensor<R>) -> Result<Tensor<R>>
     where
         R: Runtime<DType = DType>,
         C: RuntimeClient<R> + ActivationOps<R>,
@@ -949,7 +949,7 @@ fn build_sliding_window_mask<R: Runtime<DType = DType>>(
     Tensor::<R>::from_slice(&mask, &[1, 1, q_len, kv_len], device).map_err(Error::Numr)
 }
 
-fn repeat_kv_tensor<R, C>(client: &C, x: &Tensor<R>, repeat: usize) -> Result<Tensor<R>>
+pub(super) fn repeat_kv_tensor<R, C>(client: &C, x: &Tensor<R>, repeat: usize) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
     C: RuntimeClient<R> + ShapeOps<R>,
@@ -974,7 +974,7 @@ where
         .map_err(Error::Numr)
 }
 
-fn linear_forward<R, C>(
+pub(super) fn linear_forward<R, C>(
     client: &C,
     x: &Tensor<R>,
     weight_t: &Tensor<R>,
@@ -1003,14 +1003,14 @@ where
     out.reshape(&out_shape).map_err(Error::Numr)
 }
 
-fn transpose_2d_contig<R: Runtime<DType = DType>>(w: &Tensor<R>) -> Result<Tensor<R>> {
+pub(super) fn transpose_2d_contig<R: Runtime<DType = DType>>(w: &Tensor<R>) -> Result<Tensor<R>> {
     w.transpose(0, 1)
         .map_err(Error::Numr)?
         .contiguous()
         .map_err(Error::Numr)
 }
 
-fn check_shape(name: &str, actual: &[usize], expected: &[usize]) -> Result<()> {
+pub(super) fn check_shape(name: &str, actual: &[usize], expected: &[usize]) -> Result<()> {
     if actual != expected {
         return Err(Error::ModelError {
             reason: format!("shape mismatch for '{name}': expected {expected:?}, got {actual:?}"),
@@ -1019,7 +1019,7 @@ fn check_shape(name: &str, actual: &[usize], expected: &[usize]) -> Result<()> {
     Ok(())
 }
 
-fn check_dtype_device<R: Runtime<DType = DType>>(
+pub(super) fn check_dtype_device<R: Runtime<DType = DType>>(
     name: &str,
     tensor: &Tensor<R>,
     expected_dtype: DType,
@@ -1047,7 +1047,7 @@ fn check_dtype_device<R: Runtime<DType = DType>>(
     Ok(())
 }
 
-fn check_opt_bias<R: Runtime<DType = DType>>(
+pub(super) fn check_opt_bias<R: Runtime<DType = DType>>(
     name: &str,
     bias: &Option<Tensor<R>>,
     expected_len: usize,

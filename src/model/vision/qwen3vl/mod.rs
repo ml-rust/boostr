@@ -11,12 +11,14 @@ pub mod encoder;
 pub mod loader;
 pub mod preprocess;
 pub mod rope2d;
+pub mod safetensors_loader;
 
 pub use bicubic::{RgbImage, resize_bicubic};
 pub use config::Qwen3VlVisionConfig;
-pub use encoder::Qwen3VlVision;
+pub use encoder::{DeepStackMerger, Qwen3VlVision};
 pub use loader::{load_qwen3vl_vision_from_reader, load_qwen3vl_vision_gguf};
 pub use preprocess::{
     PreprocessedImage, decode_image, preprocess, preprocess_bytes, resize_pad_ceil, smart_resize,
 };
 pub use rope2d::{Rope2dTables, rope2d_tables};
+pub use safetensors_loader::from_hf_varbuilder;

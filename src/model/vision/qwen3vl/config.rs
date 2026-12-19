@@ -36,6 +36,8 @@ pub struct Qwen3VlVisionConfig {
     pub image_min_tokens: usize,
     /// Largest number of output tokens an image resizes down to.
     pub image_max_tokens: usize,
+    /// ViT block indices whose intermediate states are tapped by DeepStack mergers.
+    pub deepstack_visual_indexes: Vec<usize>,
 }
 
 impl Qwen3VlVisionConfig {
@@ -82,6 +84,22 @@ impl Qwen3VlVisionConfig {
             .unwrap_or(1e-6);
         let image_mean = f32_triple(meta, "clip.vision.image_mean")?;
         let image_std = f32_triple(meta, "clip.vision.image_std")?;
+        let deepstack_visual_indexes = meta
+            .get_array("clip.vision.deepstack_visual_indexes")
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_u32().map(u64::from))
+                            .map(|n| n as usize)
+                            .ok_or_else(|| Error::ModelError {
+                                reason: "qwen3vl vision: clip.vision.deepstack_visual_indexes entry is not an integer".into(),
+                            })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
 
         let cfg = Self {
             image_size,
@@ -97,6 +115,89 @@ impl Qwen3VlVisionConfig {
             image_std,
             image_min_tokens: 8,
             image_max_tokens: 4096,
+            deepstack_visual_indexes,
+        };
+        cfg.check()?;
+        Ok(cfg)
+    }
+
+    /// Parse tower sizes from a HuggingFace `vision_config` JSON object.
+    pub fn from_hf_json(value: &serde_json::Value) -> Result<Self> {
+        let req_usize = |keys: &[&str]| -> Result<usize> {
+            for &key in keys {
+                if let Some(n) = value.get(key).and_then(serde_json::Value::as_u64) {
+                    return Ok(n as usize);
+                }
+            }
+            Err(Error::ModelError {
+                reason: format!("qwen3vl vision: missing HF config key {:?}", keys),
+            })
+        };
+        let opt_usize = |keys: &[&str], default: usize| -> usize {
+            for &key in keys {
+                if let Some(n) = value.get(key).and_then(serde_json::Value::as_u64) {
+                    return n as usize;
+                }
+            }
+            default
+        };
+        let opt_triple = |key: &str| -> [f32; 3] {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .filter(|a| a.len() == 3)
+                .and_then(|a| {
+                    Some([
+                        a[0].as_f64()? as f32,
+                        a[1].as_f64()? as f32,
+                        a[2].as_f64()? as f32,
+                    ])
+                })
+                .unwrap_or([0.5; 3])
+        };
+        let deepstack_visual_indexes = match value.get("deepstack_visual_indexes") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    v.as_u64()
+                        .map(|n| n as usize)
+                        .ok_or_else(|| Error::ModelError {
+                            reason: format!(
+                                "qwen3vl vision: deepstack_visual_indexes[{i}] must be a non-negative integer, got {v}"
+                            ),
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(other) => {
+                return Err(Error::ModelError {
+                    reason: format!(
+                        "qwen3vl vision: deepstack_visual_indexes must be an array of integers, got {other}"
+                    ),
+                });
+            }
+        };
+
+        let cfg = Self {
+            image_size: opt_usize(&["image_size"], 768),
+            patch_size: req_usize(&["patch_size"])?,
+            hidden_size: req_usize(&["hidden_size"])?,
+            intermediate_size: req_usize(&["intermediate_size"])?,
+            num_layers: req_usize(&["depth", "num_hidden_layers", "num_layers"])?,
+            num_heads: req_usize(&["num_heads", "num_attention_heads"])?,
+            spatial_merge: opt_usize(&["spatial_merge_size", "spatial_merge"], 2),
+            projection_dim: req_usize(&["out_hidden_size", "projection_dim"])?,
+            layer_norm_eps: value
+                .get("layer_norm_eps")
+                .and_then(serde_json::Value::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(1e-6),
+            image_mean: opt_triple("image_mean"),
+            image_std: opt_triple("image_std"),
+            image_min_tokens: opt_usize(&["image_min_tokens"], 8),
+            image_max_tokens: opt_usize(&["image_max_tokens"], 4096),
+            deepstack_visual_indexes,
         };
         cfg.check()?;
         Ok(cfg)
@@ -136,6 +237,14 @@ impl Qwen3VlVisionConfig {
                 "token limits min {} max {} invalid",
                 self.image_min_tokens, self.image_max_tokens
             )));
+        }
+        for &idx in &self.deepstack_visual_indexes {
+            if idx >= self.num_layers {
+                return Err(bad(&format!(
+                    "deepstack_visual_indexes entry {idx} out of range for num_layers {}",
+                    self.num_layers
+                )));
+            }
         }
         Ok(())
     }
@@ -214,6 +323,7 @@ pub(crate) fn bonsai2_test_config() -> Qwen3VlVisionConfig {
         image_std: [0.5; 3],
         image_min_tokens: 8,
         image_max_tokens: 4096,
+        deepstack_visual_indexes: Vec::new(),
     }
 }
 

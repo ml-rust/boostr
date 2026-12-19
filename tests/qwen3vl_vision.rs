@@ -82,6 +82,7 @@ fn bonsai2_config() -> Qwen3VlVisionConfig {
         image_std: [0.5; 3],
         image_min_tokens: 8,
         image_max_tokens: 4096,
+        deepstack_visual_indexes: Vec::new(),
     }
 }
 

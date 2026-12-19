@@ -20,6 +20,7 @@
 //! The Hadamard attach lives in `attach`, per-layer builders in
 //! `gguf_layers`.
 
+use super::super::mtp::Qwen35MtpHead;
 use super::attach::Attach;
 use super::build::{Qwen35Block, Qwen35Model};
 use super::gguf_layers::{attention_layer, gdn_layer, rms_norm};
@@ -156,7 +157,17 @@ impl<R: Runtime<DType = DType>> Qwen35Model<R> {
         };
         let lm_head = attach.linear("output.weight", lm_head_inner)?;
 
-        Self::new(config.clone(), embed_tokens, blocks, norm, lm_head, rope)
+        let mtp = if vb.contains("mtp.fc.weight") {
+            Some(Qwen35MtpHead::from_varbuilder(vb, config)?)
+        } else {
+            None
+        };
+
+        let model = Self::new(config.clone(), embed_tokens, blocks, norm, lm_head, rope)?;
+        Ok(match mtp {
+            Some(head) => model.with_mtp(head),
+            None => model,
+        })
     }
 }
 

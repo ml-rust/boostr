@@ -11,6 +11,6 @@ pub mod rename;
 pub mod reorder;
 pub mod restructure;
 
-pub use rename::{is_dropped, qwen35_name};
+pub use rename::{is_dropped, qwen35_name, qwen35_name_with_mtp};
 pub use reorder::{reorder_qkv_v_rows, reorder_v_heads};
-pub use restructure::restructure;
+pub use restructure::{restructure, restructure_with_mtp};

@@ -12,6 +12,7 @@
 //! The GGUF loader is a separate unit: `new` takes built modules so the
 //! Hadamard attach and the quantized-vs-dense choice stay with the loader.
 
+use super::super::mtp::Qwen35MtpHead;
 use crate::error::{Error, Result};
 use crate::model::config::{GdnConfig, HybridConfig, Qwen35AttentionConfig, UniversalConfig};
 use crate::model::hybrid::{GdnBlock, Qwen35AttentionBlock};
@@ -63,6 +64,8 @@ pub struct Qwen35Model<R: Runtime> {
     pub(super) norm: RmsNorm<R>,
     pub(super) lm_head: MaybeRotatedLinear<R>,
     pub(super) rope: RoPE<R>,
+    /// Optional multi-token prediction head (`mtp.*`).
+    pub(super) mtp: Option<Qwen35MtpHead<R>>,
     /// Modules an attached PEFT adapter targets, by base-checkpoint name.
     pub(super) adapted_modules: Vec<String>,
 }
@@ -161,8 +164,20 @@ impl<R: Runtime<DType = DType>> Qwen35Model<R> {
             norm,
             lm_head,
             rope,
+            mtp: None,
             adapted_modules: Vec::new(),
         })
+    }
+
+    /// Attach an optional multi-token prediction head.
+    pub fn with_mtp(mut self, mtp: Qwen35MtpHead<R>) -> Self {
+        self.mtp = Some(mtp);
+        self
+    }
+
+    /// The optional multi-token prediction head, when loaded.
+    pub fn mtp(&self) -> Option<&Qwen35MtpHead<R>> {
+        self.mtp.as_ref()
     }
 }
 

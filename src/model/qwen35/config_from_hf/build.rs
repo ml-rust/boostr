@@ -53,6 +53,35 @@ const ARCH: &str = "qwen35";
 /// Top-level `model_type`s of Hugging Face Qwen3.5 dense checkpoints.
 pub const QWEN35_HF_MODEL_TYPES: [&str; 2] = ["qwen3_5", "qwen3_5_text"];
 
+/// Multi-token prediction (MTP) fields parsed from a Hugging Face Qwen3.5
+/// `config.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Qwen35MtpConfig {
+    pub mtp_num_hidden_layers: Option<usize>,
+    pub mtp_use_dedicated_embeddings: Option<bool>,
+}
+
+/// Parse `mtp_num_hidden_layers` and `mtp_use_dedicated_embeddings` from a
+/// Hugging Face Qwen3.5 `config.json`.
+///
+/// # Errors
+///
+/// [`Error::ModelError`] when either key is present with the wrong type or
+/// `config` is not a JSON object.
+pub fn qwen35_mtp_config_from_hf(config: &Value) -> Result<Qwen35MtpConfig> {
+    let keys = Keys::new(config)?;
+    let mtp_num_hidden_layers = keys.opt_usize("mtp_num_hidden_layers")?;
+    let mtp_use_dedicated_embeddings = match keys.get("mtp_use_dedicated_embeddings") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(v) => return Err(bad("mtp_use_dedicated_embeddings", v, "a boolean")),
+    };
+    Ok(Qwen35MtpConfig {
+        mtp_num_hidden_layers,
+        mtp_use_dedicated_embeddings,
+    })
+}
+
 /// `true` when `config`'s top-level `model_type` is in
 /// [`QWEN35_HF_MODEL_TYPES`].
 pub fn is_qwen35_hf_config(config: &Value) -> bool {
@@ -301,5 +330,22 @@ mod tests {
         assert!(!is_qwen35_hf_config(&json));
         let err = qwen35_config_from_hf(&json).unwrap_err().to_string();
         assert!(err.contains("qwen3_5_moe"), "{err}");
+    }
+
+    #[test]
+    fn mtp_config_parses_optional_fields() {
+        let cfg9b = qwen35_mtp_config_from_hf(&parse(QWEN35_9B)).unwrap();
+        assert_eq!(cfg9b.mtp_num_hidden_layers, Some(1));
+        assert_eq!(cfg9b.mtp_use_dedicated_embeddings, Some(false));
+
+        let clef = qwen35_mtp_config_from_hf(&parse(CLEF_FLASH)).unwrap();
+        assert_eq!(clef.mtp_num_hidden_layers, Some(0));
+        assert_eq!(clef.mtp_use_dedicated_embeddings, Some(false));
+
+        let absent = qwen35_mtp_config_from_hf(&serde_json::json!({})).unwrap();
+        assert_eq!(absent, Qwen35MtpConfig::default());
+
+        let bad_val = serde_json::json!({"mtp_use_dedicated_embeddings": "no"});
+        assert!(qwen35_mtp_config_from_hf(&bad_val).is_err());
     }
 }

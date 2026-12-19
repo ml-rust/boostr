@@ -76,6 +76,62 @@ where
         self.forward_qwen35_embeds(client, &embeds, &positions, kv_cache, gdn_state)
     }
 
+    /// Inference forward returning `(logits, normed_hidden_states)` without
+    /// re-running the trunk.
+    ///
+    /// Both tensors have batch and sequence dims `[batch, seq, ..]`:
+    /// `logits` is `[batch, seq, vocab_size]` and `normed_hidden_states` is
+    /// `[batch, seq, hidden_size]`.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`forward_qwen35`](Self::forward_qwen35).
+    pub fn forward_qwen35_with_hidden<C>(
+        &self,
+        client: &C,
+        input_ids: &Tensor<R>,
+        kv_cache: &mut LayeredKvCache<R>,
+        gdn_state: &mut LayeredGdnState<R>,
+        rope_pos: usize,
+    ) -> Result<(Tensor<R>, Tensor<R>)>
+    where
+        C: ModelClient<R>,
+        R::Client: TensorOps<R>
+            + ScalarOps<R>
+            + ReduceOps<R>
+            + IndexingOps<R>
+            + ShapeOps<R>
+            + ActivationOps<R>
+            + BinaryOps<R>
+            + UnaryOps<R>
+            + CompareOps<R>
+            + ConditionalOps<R>
+            + ConvOps<R>
+            + DequantOps<R>
+            + MatmulOps<R>,
+    {
+        let shape = input_ids.shape();
+        if shape.len() != 2 {
+            return Err(Error::ModelError {
+                reason: format!("qwen35: input_ids must be [batch, seq], got {shape:?}"),
+            });
+        }
+        let positions = self.text_positions(shape[1], rope_pos, input_ids.device())?;
+        let embeds = self.embed_tokens(client, input_ids)?;
+        self.check_embeds(&embeds, &positions)?;
+        let hidden = Var::new(embeds, false);
+        let normed_hidden = self.forward_layers(
+            client,
+            hidden,
+            &positions,
+            kv_cache,
+            gdn_state,
+            &AttentionStep::Shared,
+        )?;
+        let logits = self.logits_from_hidden(client, &normed_hidden)?;
+        Ok((logits, normed_hidden.tensor().clone()))
+    }
+
     /// Contextualized hidden states for embedding extraction.
     ///
     /// Runs embed + every block + `output_norm` (no `lm_head`) over fresh
@@ -353,5 +409,26 @@ mod tests {
         let logits = run(&client, &model, &ids, &mut kv, &mut gdn, 0);
         let from_hidden = model.lm_head.forward(&client, &hidden).unwrap();
         assert!(max_abs_diff(&logits, from_hidden.tensor()) < 1e-5);
+    }
+
+    #[test]
+    fn forward_qwen35_with_hidden_matches_separate_outputs() {
+        let (client, device) = cpu_setup();
+        let model = tiny_model(&device, 0x3535_0016);
+        let ids = tokens(&device);
+
+        let (mut kv_a, mut gdn_a) = caches(&device, &model);
+        let (logits_both, hidden_both) = model
+            .forward_qwen35_with_hidden(&client, &ids, &mut kv_a, &mut gdn_a, 0)
+            .unwrap();
+        assert_eq!(logits_both.shape(), &[1, SEQ, VOCAB]);
+        assert_eq!(hidden_both.shape(), &[1, SEQ, HIDDEN]);
+
+        let (mut kv_b, mut gdn_b) = caches(&device, &model);
+        let logits_only = run(&client, &model, &ids, &mut kv_b, &mut gdn_b, 0);
+        let hidden_only = model.forward_hidden(&client, &ids).unwrap();
+
+        assert!(max_abs_diff(&logits_both, &logits_only) < 1e-5);
+        assert!(max_abs_diff(&hidden_both, hidden_only.tensor()) < 1e-5);
     }
 }

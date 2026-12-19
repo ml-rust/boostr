@@ -26,7 +26,10 @@ mod gguf_layers;
 mod head_rows;
 mod params;
 
+pub(in crate::model::qwen35) use attach::Attach;
 pub use build::{Qwen35AttentionLayer, Qwen35Block, Qwen35GdnLayer, Qwen35Model};
+pub(in crate::model::qwen35) use forward_layers::ffn_residual;
+pub(in crate::model::qwen35) use gguf_layers::{attention_layer, rms_norm};
 
 #[cfg(test)]
 pub(crate) use adapter::tests::{ALL_MODULES, factors as adapter_entries, write_adapter};

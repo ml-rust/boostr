@@ -24,14 +24,17 @@ use std::collections::HashMap;
 /// uploaded to `device` once and cheaply cloned for every tensor that
 /// shares the width — `Tensor::clone` shares storage rather than copying
 /// device memory.
-pub(super) struct Attach<'a, R: Runtime> {
+pub(in crate::model::qwen35) struct Attach<'a, R: Runtime> {
     hadamard: Option<&'a HadamardContract>,
     device: &'a R::Device,
     by_width: RefCell<HashMap<usize, HadamardRotation<R>>>,
 }
 
 impl<'a, R: Runtime<DType = DType>> Attach<'a, R> {
-    pub(super) fn new(hadamard: Option<&'a HadamardContract>, device: &'a R::Device) -> Self {
+    pub(in crate::model::qwen35) fn new(
+        hadamard: Option<&'a HadamardContract>,
+        device: &'a R::Device,
+    ) -> Self {
         Self {
             hadamard,
             device,

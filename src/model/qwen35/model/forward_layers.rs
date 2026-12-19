@@ -179,7 +179,7 @@ where
 }
 
 /// `h = x + mixed; h + mlp(post_norm(h))`.
-pub(super) fn ffn_residual<R, C>(
+pub(in crate::model::qwen35) fn ffn_residual<R, C>(
     client: &C,
     x: &Var<R>,
     mixed: &Var<R>,

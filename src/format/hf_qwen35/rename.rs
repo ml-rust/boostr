@@ -18,6 +18,12 @@ const DROPPED_PREFIXES: [&str; 3] = ["mtp.", "model.mtp.", "model.visual."];
 /// Wrapper prefix of the text model in `Qwen3_5ForConditionalGeneration`.
 const LANGUAGE_MODEL_PREFIX: &str = "model.language_model.";
 
+/// Wrapper prefix of MTP tensors in `Qwen3_5ForConditionalGeneration`.
+const MODEL_MTP_PREFIX: &str = "model.mtp.";
+
+/// Vision tower prefix, always dropped for text inference.
+const VISION_PREFIX: &str = "model.visual.";
+
 /// Suffix renames, Hugging Face to `qwen35` loader.
 const SUFFIX_RENAMES: [(&str, &str); 3] = [
     (
@@ -42,16 +48,40 @@ pub fn qwen35_name(name: &str) -> Option<String> {
     if is_dropped(name) {
         return None;
     }
+    Some(normalize_name(name))
+}
+
+/// The `qwen35` loader name of the Hugging Face tensor `name`, retaining
+/// `mtp.*` and `model.mtp.*` tensors under the canonical `mtp.*` prefix.
+/// Vision tensors (`model.visual.*`) are still dropped.
+pub fn qwen35_name_with_mtp(name: &str) -> Option<String> {
+    if name.starts_with(VISION_PREFIX) {
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix(MODEL_MTP_PREFIX) {
+        return Some(apply_suffix_renames(format!("mtp.{rest}")));
+    }
+    if name.starts_with("mtp.") {
+        return Some(apply_suffix_renames(name.to_string()));
+    }
+    Some(normalize_name(name))
+}
+
+fn normalize_name(name: &str) -> String {
     let name = match name.strip_prefix(LANGUAGE_MODEL_PREFIX) {
         Some(rest) => format!("model.{rest}"),
         None => name.to_string(),
     };
+    apply_suffix_renames(name)
+}
+
+fn apply_suffix_renames(name: String) -> String {
     for (from, to) in SUFFIX_RENAMES {
         if let Some(stem) = name.strip_suffix(from) {
-            return Some(format!("{stem}{to}"));
+            return format!("{stem}{to}");
         }
     }
-    Some(name)
+    name
 }
 
 #[cfg(test)]
@@ -115,5 +145,29 @@ mod tests {
         assert_eq!(qwen35_name("model.mtp.norm.weight"), None);
         assert_eq!(qwen35_name("model.visual.patch_embed.proj.weight"), None);
         assert!(!is_dropped("model.language_model.norm.weight"));
+    }
+
+    #[test]
+    fn with_mtp_retains_canonical_mtp_and_drops_vision() {
+        assert_eq!(
+            qwen35_name_with_mtp("mtp.fc.weight").as_deref(),
+            Some("mtp.fc.weight")
+        );
+        assert_eq!(
+            qwen35_name_with_mtp("model.mtp.norm.weight").as_deref(),
+            Some("mtp.norm.weight")
+        );
+        assert_eq!(
+            qwen35_name_with_mtp("model.mtp.layers.0.self_attn.q_proj.weight").as_deref(),
+            Some("mtp.layers.0.self_attn.q_proj.weight")
+        );
+        assert_eq!(
+            qwen35_name_with_mtp("model.visual.patch_embed.proj.weight"),
+            None
+        );
+        assert_eq!(
+            qwen35_name_with_mtp("model.language_model.layers.0.linear_attn.A_log").as_deref(),
+            Some("model.layers.0.linear_attn.a_neg_exp")
+        );
     }
 }

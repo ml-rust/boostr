@@ -19,7 +19,7 @@ use numr::ops::ShapeOps;
 use numr::runtime::Runtime;
 
 /// `RmsNorm` from a `[hidden]` weight at `name`, not trainable.
-pub(super) fn rms_norm<R: Runtime<DType = DType>>(
+pub(in crate::model::qwen35) fn rms_norm<R: Runtime<DType = DType>>(
     vb: &mut VarBuilder<R>,
     name: &str,
     eps: f32,
@@ -115,7 +115,7 @@ where
 }
 
 /// One gated full-attention layer from `model.layers.{layer}`.
-pub(super) fn attention_layer<R: Runtime<DType = DType>>(
+pub(in crate::model::qwen35) fn attention_layer<R: Runtime<DType = DType>>(
     layer_vb: &mut VarBuilder<R>,
     attach: &Attach<'_, R>,
     layer: usize,

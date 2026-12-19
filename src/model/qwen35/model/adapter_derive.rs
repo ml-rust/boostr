@@ -97,6 +97,7 @@ impl<R: Runtime<DType = DType>> Qwen35Model<R> {
             norm: self.norm.alias(),
             lm_head: self.lm_head.alias(),
             rope: self.rope.alias(),
+            mtp: None,
             adapted_modules: self.adapted_modules.clone(),
         }
     }

@@ -10,4 +10,7 @@ mod fields;
 mod fixtures;
 mod keys;
 
-pub use build::{QWEN35_HF_MODEL_TYPES, is_qwen35_hf_config, qwen35_config_from_hf};
+pub use build::{
+    QWEN35_HF_MODEL_TYPES, Qwen35MtpConfig, is_qwen35_hf_config, qwen35_config_from_hf,
+    qwen35_mtp_config_from_hf,
+};

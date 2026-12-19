@@ -28,7 +28,7 @@
 //! `a_neg_exp` into its activations as stored.
 
 use super::edits::{edit, edit_gdn_layer, model_error, plus_one};
-use super::rename::qwen35_name;
+use super::rename::{qwen35_name, qwen35_name_with_mtp};
 use crate::error::Result;
 use crate::model::config::UniversalConfig;
 use crate::nn::VarMap;
@@ -51,6 +51,52 @@ use numr::runtime::Runtime;
 pub fn restructure<R: Runtime<DType = DType>>(
     map: &mut VarMap<R>,
     config: &UniversalConfig,
+) -> Result<()>
+where
+    R::Client: ShapeOps<R> + BinaryOps<R> + UnaryOps<R> + TypeConversionOps<R>,
+{
+    restructure_inner(map, config, false)
+}
+
+/// Same as [`restructure`], except `mtp.*` and `model.mtp.*` tensors are
+/// retained under the canonical `mtp.*` prefix and any present MTP RMSNorm
+/// weights receive the `1 + w` edit.
+///
+/// # Errors
+///
+/// Same error conditions as [`restructure`].
+pub fn restructure_with_mtp<R: Runtime<DType = DType>>(
+    map: &mut VarMap<R>,
+    config: &UniversalConfig,
+) -> Result<()>
+where
+    R::Client: ShapeOps<R> + BinaryOps<R> + UnaryOps<R> + TypeConversionOps<R>,
+{
+    restructure_inner(map, config, true)
+}
+
+fn is_mtp_norm_name(name: &str) -> bool {
+    if matches!(
+        name,
+        "mtp.pre_fc_norm_embedding.weight" | "mtp.pre_fc_norm_hidden.weight" | "mtp.norm.weight"
+    ) {
+        return true;
+    }
+    name.starts_with("mtp.layers.")
+        && [
+            ".input_layernorm.weight",
+            ".post_attention_layernorm.weight",
+            ".self_attn.q_norm.weight",
+            ".self_attn.k_norm.weight",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+fn restructure_inner<R: Runtime<DType = DType>>(
+    map: &mut VarMap<R>,
+    config: &UniversalConfig,
+    keep_mtp: bool,
 ) -> Result<()>
 where
     R::Client: ShapeOps<R> + BinaryOps<R> + UnaryOps<R> + TypeConversionOps<R>,
@@ -84,7 +130,11 @@ where
 
     let names: Vec<String> = map.names().map(str::to_string).collect();
     for name in names {
-        let target = qwen35_name(&name);
+        let target = if keep_mtp {
+            qwen35_name_with_mtp(&name)
+        } else {
+            qwen35_name(&name)
+        };
         if target.as_deref() == Some(name.as_str()) {
             continue;
         }
@@ -110,6 +160,16 @@ where
         }
     }
     edit(map, "model.norm.weight", plus_one)?;
+    if keep_mtp {
+        let mtp_norms: Vec<String> = map
+            .names()
+            .filter(|n| is_mtp_norm_name(n))
+            .map(str::to_string)
+            .collect();
+        for name in mtp_norms {
+            edit(map, &name, plus_one)?;
+        }
+    }
     map.mark_hf_restructured();
     Ok(())
 }
@@ -492,5 +552,43 @@ pub(crate) mod tests {
         hf.insert(name.into(), tensor(name, &[3, config.hidden_size], &device));
         let err = restructure(&mut hf, &config).unwrap_err().to_string();
         assert!(err.contains("in_proj_qkv"), "{err}");
+    }
+
+    #[test]
+    fn restructure_with_mtp_keeps_and_edits_mtp_tensors() {
+        let (client, device) = cpu_setup();
+        let config = tiny_config();
+        let (mut hf, _) = maps(&client, &device, &config);
+        let h = config.hidden_size;
+        hf.insert(
+            "model.mtp.norm.weight".into(),
+            tensor("model.mtp.norm.weight", &[h], &device),
+        );
+        let orig_norm = hf
+            .get_tensor("model.mtp.norm.weight")
+            .unwrap()
+            .to_vec::<f32>();
+        let orig_layer_norm = hf
+            .get_tensor("mtp.layers.0.input_layernorm.weight")
+            .unwrap()
+            .to_vec::<f32>();
+
+        restructure_with_mtp(&mut hf, &config).unwrap();
+        assert!(hf.contains("mtp.fc.weight"));
+        assert!(hf.contains("mtp.norm.weight"));
+        assert!(!hf.contains("model.mtp.norm.weight"));
+        assert!(!hf.contains("model.visual.patch_embed.proj.weight"));
+
+        let got_norm = hf.get_tensor("mtp.norm.weight").unwrap().to_vec::<f32>();
+        let got_layer_norm = hf
+            .get_tensor("mtp.layers.0.input_layernorm.weight")
+            .unwrap()
+            .to_vec::<f32>();
+        for (got, orig) in got_norm.iter().zip(&orig_norm) {
+            assert!((got - (orig + 1.0)).abs() < 1e-6);
+        }
+        for (got, orig) in got_layer_norm.iter().zip(&orig_layer_norm) {
+            assert!((got - (orig + 1.0)).abs() < 1e-6);
+        }
     }
 }

@@ -17,7 +17,7 @@ use numr::runtime::Runtime;
 /// F16 on CUDA (when the `f16` feature is enabled) so matmul uses WMMA tensor
 /// cores; the F32 matmul kernel has no tensor cores and is ~50–100× slower for
 /// these shapes. CPU and WGPU keep F32 (no host-side F16 WMMA; WGPU is 32-bit).
-fn preferred_compute_dtype<R: Runtime>() -> DType {
+pub(super) fn preferred_compute_dtype<R: Runtime>() -> DType {
     // `R::name()` is the dtype selector; bind it unconditionally so the type
     // parameter is always used (the F16 result is gated behind the feature).
     let is_cuda = R::name() == "cuda";
@@ -47,69 +47,75 @@ impl<R: Runtime<DType = DType>> EmbeddingPipeline<R> {
     where
         R::Client: Clone + TypeConversionOps<R> + DequantOps<R>,
     {
-        // The container is boostr's to read; what the vocabulary *means* is
-        // splintr's, so the metadata is lifted into a plain struct and handed
-        // straight over rather than interpreted here.
-        let tokenizer =
-            splintr::from_gguf_vocab(extract_gguf_vocab(gguf.metadata())?).map_err(|e| {
-                crate::error::Error::ModelError {
-                    reason: format!("GGUF tokenizer: {e}"),
-                }
-            })?;
-        let mut config = EncoderConfig::from_gguf_metadata(gguf.metadata())?;
-        config.compute_dtype = preferred_compute_dtype::<R>();
-        let d = &device;
-
-        let pooling = Pooling::from_config(&config);
-
-        let encoder = match config.arch_family {
-            ArchFamily::NomicBert => {
-                // Obtain a default client to satisfy from_weights_nomic's C bound.
-                // compute_dtype remains F32 on this path so no casts are issued.
-                let client = R::default_client(d);
-                Encoder::from_weights_nomic(config, pooling, &client, |gguf_name| {
-                    gguf.load_tensor_f32::<R>(gguf_name, d)
-                        .map(Weight::Standard)
-                })?
-            }
-            ArchFamily::GemmaEmbedding => {
-                // Obtain a default client to satisfy from_weights_gemma's C bound.
-                // compute_dtype remains F32 on this path so no casts are issued.
-                let client = R::default_client(d);
-                Encoder::from_weights_gemma(config, pooling, &client, |gguf_name| {
-                    gguf.load_tensor_f32::<R>(gguf_name, d)
-                        .map(Weight::Standard)
-                })?
-            }
-            ArchFamily::Qwen3 => {
-                let client = R::default_client(d);
-                Encoder::from_weights_qwen3(config, pooling, &client, |gguf_name| {
-                    gguf.load_tensor_f32::<R>(gguf_name, d)
-                        .map(Weight::Standard)
-                })?
-            }
-            ArchFamily::JinaBertV2 => {
-                let client = R::default_client(d);
-                Encoder::from_weights_jina_v2(config, pooling, &client, |gguf_name| {
-                    gguf.load_tensor_f32::<R>(gguf_name, d)
-                        .map(Weight::Standard)
-                })?
-            }
-            ArchFamily::JinaBertV3 => {
-                let client = R::default_client(d);
-                Encoder::from_weights_jina_v3(config, pooling, &client, |gguf_name| {
-                    gguf.load_tensor_f32::<R>(gguf_name, d)
-                        .map(Weight::Standard)
-                })?
-            }
-            _ => Encoder::from_weights(config, pooling, |hf_name| {
-                let gguf_name = hf_name_to_gguf(hf_name);
-                gguf.load_tensor_f32::<R>(&gguf_name, d)
-            })?,
-        };
-
+        let (encoder, tokenizer) = load_encoder_from_gguf::<R>(gguf, &device, None)?;
         Ok(Self::new(encoder, tokenizer, device))
     }
+}
+
+/// Shared GGUF encoder + tokenizer loader used by both `EmbeddingPipeline` and
+/// `RerankerPipeline`. When `pooling_override` is `Some`, it overrides the
+/// file's declared pooling strategy (rerankers always pool from `[CLS]`).
+pub(super) fn load_encoder_from_gguf<R: Runtime<DType = DType>>(
+    gguf: &mut Gguf,
+    device: &R::Device,
+    pooling_override: Option<Pooling>,
+) -> Result<(Encoder<R>, splintr::AnyTokenizer)>
+where
+    R::Client: Clone + TypeConversionOps<R> + DequantOps<R>,
+{
+    let tokenizer =
+        splintr::from_gguf_vocab(extract_gguf_vocab(gguf.metadata())?).map_err(|e| {
+            crate::error::Error::ModelError {
+                reason: format!("GGUF tokenizer: {e}"),
+            }
+        })?;
+    let mut config = EncoderConfig::from_gguf_metadata(gguf.metadata())?;
+    config.compute_dtype = preferred_compute_dtype::<R>();
+    let pooling = pooling_override.unwrap_or_else(|| Pooling::from_config(&config));
+
+    let encoder = match config.arch_family {
+        ArchFamily::NomicBert => {
+            let client = R::default_client(device);
+            Encoder::from_weights_nomic(config, pooling, &client, |gguf_name| {
+                gguf.load_tensor_f32::<R>(gguf_name, device)
+                    .map(Weight::Standard)
+            })?
+        }
+        ArchFamily::GemmaEmbedding => {
+            let client = R::default_client(device);
+            Encoder::from_weights_gemma(config, pooling, &client, |gguf_name| {
+                gguf.load_tensor_f32::<R>(gguf_name, device)
+                    .map(Weight::Standard)
+            })?
+        }
+        ArchFamily::Qwen3 => {
+            let client = R::default_client(device);
+            Encoder::from_weights_qwen3(config, pooling, &client, |gguf_name| {
+                gguf.load_tensor_f32::<R>(gguf_name, device)
+                    .map(Weight::Standard)
+            })?
+        }
+        ArchFamily::JinaBertV2 => {
+            let client = R::default_client(device);
+            Encoder::from_weights_jina_v2(config, pooling, &client, |gguf_name| {
+                gguf.load_tensor_f32::<R>(gguf_name, device)
+                    .map(Weight::Standard)
+            })?
+        }
+        ArchFamily::JinaBertV3 => {
+            let client = R::default_client(device);
+            Encoder::from_weights_jina_v3(config, pooling, &client, |gguf_name| {
+                gguf.load_tensor_f32::<R>(gguf_name, device)
+                    .map(Weight::Standard)
+            })?
+        }
+        _ => Encoder::from_weights(config, pooling, |hf_name| {
+            let gguf_name = hf_name_to_gguf(hf_name);
+            gguf.load_tensor_f32::<R>(&gguf_name, device)
+        })?,
+    };
+
+    Ok((encoder, tokenizer))
 }
 
 /// Map HuggingFace BERT weight names to GGUF standard names.
@@ -121,7 +127,7 @@ impl<R: Runtime<DType = DType>> EmbeddingPipeline<R> {
 /// - `blk.{i}.ffn_up.weight` / `.bias` (intermediate.dense)
 /// - `blk.{i}.ffn_down.weight` / `.bias` (output.dense)
 /// - `blk.{i}.layer_output_norm.weight` / `.bias`
-fn hf_name_to_gguf(hf: &str) -> String {
+pub(super) fn hf_name_to_gguf(hf: &str) -> String {
     // Embeddings
     if hf == "embeddings.word_embeddings.weight" {
         return "token_embd.weight".into();

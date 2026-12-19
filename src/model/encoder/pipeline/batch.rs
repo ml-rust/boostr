@@ -20,7 +20,7 @@ const SEQ_LEN_BUCKETS: [usize; 6] = [64, 128, 192, 256, 384, 512];
 
 /// Smallest bucket `>= raw` (capped at `max_seq`); for lengths beyond the last
 /// bucket, the next multiple of 16.
-fn seq_len_bucket(raw: usize, max_seq: usize) -> usize {
+pub(super) fn seq_len_bucket(raw: usize, max_seq: usize) -> usize {
     SEQ_LEN_BUCKETS
         .iter()
         .copied()
@@ -190,7 +190,11 @@ impl<R: Runtime<DType = DType>> EmbeddingPipeline<R> {
 /// of all rows at once, so peak memory grows with the input count. Each range
 /// holds at least one row, even a row whose bucket alone exceeds `budget`.
 /// Ranges cover `lens` in order.
-fn padded_sub_batches(lens: &[usize], max_seq: usize, budget: usize) -> Vec<Range<usize>> {
+pub(super) fn padded_sub_batches(
+    lens: &[usize],
+    max_seq: usize,
+    budget: usize,
+) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0;
     while start < lens.len() {

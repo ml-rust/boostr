@@ -11,6 +11,9 @@
 pub(crate) mod batch;
 mod embed;
 mod load;
+mod rerank;
+mod rerank_load;
 mod varlen;
 
 pub use embed::{EmbedPrefixes, EmbeddingPipeline};
+pub use rerank::{RerankResult, RerankerPipeline};

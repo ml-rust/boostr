@@ -9,7 +9,10 @@ pub use super::config::{
     MoeConfig, Qwen35AttentionConfig, RopeScalingConfig, SsmConfig, UniversalConfig, VisionConfig,
     load_config_auto, load_huggingface_config,
 };
-pub use super::encoder::{EmbeddingPipeline, Encoder, EncoderClient, EncoderConfig, Pooling};
+pub use super::encoder::{
+    ClassifierHead, EmbeddingPipeline, Encoder, EncoderClient, EncoderConfig, Pooling,
+    RerankResult, RerankerPipeline,
+};
 pub use super::hybrid::{HybridModel, HybridRow};
 pub use super::llama::model::blocks::ExpertWeights;
 pub use super::llama::{Llama, LlamaTp};

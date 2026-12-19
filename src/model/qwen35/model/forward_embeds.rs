@@ -64,11 +64,11 @@ where
         device: &R::Device,
     ) -> Result<Tensor<R>> {
         let max_pos = self.rope_table_len();
-        if rope_pos + seq > max_pos {
+        if rope_pos.checked_add(seq).is_none_or(|end| end > max_pos) {
             return Err(Error::ModelError {
                 reason: format!(
                     "qwen35: rope positions {rope_pos}..{} exceed the rope table of {max_pos}",
-                    rope_pos + seq
+                    rope_pos.saturating_add(seq)
                 ),
             });
         }

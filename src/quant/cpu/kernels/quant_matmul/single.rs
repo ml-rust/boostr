@@ -31,6 +31,11 @@ pub fn quant_matmul_f32(
 
     debug_assert_eq!(weight_bytes.len(), n * row_bytes);
 
+    if format == QuantFormat::Q8_0 && k.is_multiple_of(32) {
+        simd::q8_0_gemm::q8_0_gemm_f32(act, weight_bytes, output, m, k, n);
+        return;
+    }
+
     // Parallel over chunks of output columns (N dimension).
     // Each chunk processes a range of weight rows independently with its own
     // dequant buffer, avoiding false sharing by writing to disjoint output regions.

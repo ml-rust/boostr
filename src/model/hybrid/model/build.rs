@@ -189,6 +189,7 @@ pub(crate) mod tests {
                 rope_scaling: None,
                 sliding_window: None,
                 use_alibi: false,
+                rope_sections: None,
             }),
             ssm: Some(crate::model::config::SsmConfig {
                 variant: "mamba2".into(),
@@ -252,6 +253,7 @@ pub(crate) mod tests {
                 rope_scaling: None,
                 sliding_window,
                 use_alibi,
+                rope_sections: None,
             }),
             ssm: Some(SsmConfig {
                 variant: "mamba2".into(),

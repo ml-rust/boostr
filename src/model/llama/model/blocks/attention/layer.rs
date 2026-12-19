@@ -13,6 +13,7 @@ use numr::ops::{
     ShapeOps, TensorOps, UnaryOps,
 };
 use numr::runtime::Runtime;
+use numr::tensor::Tensor;
 
 /// GQA attention with Q/K/V projections
 pub struct LlamaAttention<R: Runtime> {
@@ -46,6 +47,9 @@ pub struct LlamaAttention<R: Runtime> {
     pub(crate) clip_qkv: Option<f32>,
     /// Multiplies the ALiBi bias (Falcon: `1/sqrt(head_dim)`).
     pub(crate) alibi_scale: f32,
+    /// Precomputed IMROPE stream selector `[4, 1, head_dim / 2]` when
+    /// `AttentionConfig::rope_sections` is set.
+    pub(crate) mrope_selector: Option<Tensor<R>>,
 }
 
 impl<R: Runtime<DType = DType>> LlamaAttention<R> {

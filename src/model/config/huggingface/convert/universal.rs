@@ -37,6 +37,7 @@ impl HuggingFaceConfig {
             d_rope: None,
             sliding_window: self.resolved_sliding_window(&model_type),
             use_alibi: self.alibi.unwrap_or(false),
+            rope_sections: self.resolved_rope_sections(),
         });
 
         let moe = self.resolved_moe(&model_type);

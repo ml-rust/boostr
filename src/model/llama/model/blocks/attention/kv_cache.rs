@@ -41,6 +41,37 @@ impl<R: Runtime<DType = DType>> LlamaAttention<R> {
             + ConditionalOps<R>
             + DequantOps<R>,
     {
+        self.forward_with_kv_cache_and_positions(client, x, rope, kv_cache, position, None)
+    }
+
+    /// Incremental forward against a contiguous `KvCache` with optional
+    /// 4-stream IMROPE `positions` (`[4, seq_len]`, I32 or I64).
+    ///
+    /// Uses `mrope_interleaved_fused` when both `self.mrope_selector` and
+    /// `positions` are `Some`, and falls back to standard 1D RoPE otherwise.
+    pub fn forward_with_kv_cache_and_positions<C>(
+        &self,
+        client: &C,
+        x: &Var<R>,
+        rope: &RoPE<R>,
+        kv_cache: &mut KvCache<R>,
+        position: usize,
+        positions: Option<&Tensor<R>>,
+    ) -> Result<Var<R>>
+    where
+        C: ModelClient<R>,
+        R::Client: TensorOps<R>
+            + ScalarOps<R>
+            + ReduceOps<R>
+            + IndexingOps<R>
+            + ShapeOps<R>
+            + ActivationOps<R>
+            + BinaryOps<R>
+            + UnaryOps<R>
+            + CompareOps<R>
+            + ConditionalOps<R>
+            + DequantOps<R>,
+    {
         let shape = x.shape().to_vec();
         let batch = shape[0];
         let seq_len = shape[1];
@@ -48,7 +79,7 @@ impl<R: Runtime<DType = DType>> LlamaAttention<R> {
         let qkv = self.project_qkv(client, x)?;
         let (q, k, v) = (&qkv[0], &qkv[1], &qkv[2]);
 
-        // Reshape to [B, S, H, D] then permute to [B, H, S, D]
+        // Reshape to [B, S, H, D]
         let q = var_reshape(q, &[batch, seq_len, self.num_heads, self.head_dim])
             .map_err(Error::Numr)?;
         let k = var_reshape(k, &[batch, seq_len, self.num_kv_heads, self.head_dim])
@@ -56,21 +87,40 @@ impl<R: Runtime<DType = DType>> LlamaAttention<R> {
         let v = var_reshape(v, &[batch, seq_len, self.num_kv_heads, self.head_dim])
             .map_err(Error::Numr)?;
 
-        let q = numr::autograd::var_permute(&q, &[0, 2, 1, 3]).map_err(Error::Numr)?;
-        let k = numr::autograd::var_permute(&k, &[0, 2, 1, 3]).map_err(Error::Numr)?;
+        let (q, k) = if let (Some(selector), Some(pos)) = (&self.mrope_selector, positions) {
+            // Q/K norms operate on the last dimension (head_dim).
+            let (q, k) = self.apply_qk_norms(client, &q, &k)?;
+            let (cos, sin) = (rope.cos_cache(), rope.sin_cache());
+            let q = client.mrope_interleaved_fused(&q, cos, sin, pos, selector, self.head_dim)?;
+            let k = client.mrope_interleaved_fused(&k, cos, sin, pos, selector, self.head_dim)?;
+            let q = var_contiguous(
+                &numr::autograd::var_permute(&q, &[0, 2, 1, 3]).map_err(Error::Numr)?,
+            )?;
+            let k = var_contiguous(
+                &numr::autograd::var_permute(&k, &[0, 2, 1, 3]).map_err(Error::Numr)?,
+            )?;
+            (q, k)
+        } else {
+            // Permute to [B, H, S, D]
+            let q = numr::autograd::var_permute(&q, &[0, 2, 1, 3]).map_err(Error::Numr)?;
+            let k = numr::autograd::var_permute(&k, &[0, 2, 1, 3]).map_err(Error::Numr)?;
+
+            // Contiguous Q/K needed because fused RoPE kernel assumes contiguous layout.
+            let q = var_contiguous(&q)?;
+            let k = var_contiguous(&k)?;
+
+            // Optional Q/K layer norms (Command-R, Cohere) — applied before RoPE
+            let (q, k) = self.apply_qk_norms(client, &q, &k)?;
+
+            // Apply RoPE or skip for ALiBi models
+            let cos_offset =
+                var_narrow(rope.cos_cache(), 0, position, seq_len).map_err(Error::Numr)?;
+            let sin_offset =
+                var_narrow(rope.sin_cache(), 0, position, seq_len).map_err(Error::Numr)?;
+            self.apply_rotary_if_needed(client, q, k, &cos_offset, &sin_offset)?
+        };
+
         let v = numr::autograd::var_permute(&v, &[0, 2, 1, 3]).map_err(Error::Numr)?;
-
-        // Contiguous Q/K needed because fused RoPE kernel assumes contiguous layout.
-        let q = var_contiguous(&q)?;
-        let k = var_contiguous(&k)?;
-
-        // Optional Q/K layer norms (Command-R, Cohere) — applied before RoPE
-        let (q, k) = self.apply_qk_norms(client, &q, &k)?;
-
-        // Apply RoPE or skip for ALiBi models
-        let cos_offset = var_narrow(rope.cos_cache(), 0, position, seq_len).map_err(Error::Numr)?;
-        let sin_offset = var_narrow(rope.sin_cache(), 0, position, seq_len).map_err(Error::Numr)?;
-        let (q, k) = self.apply_rotary_if_needed(client, q, k, &cos_offset, &sin_offset)?;
 
         // V also needs to be contiguous for flash attention kernel
         let v = var_contiguous(&v)?;

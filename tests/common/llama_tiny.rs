@@ -62,6 +62,7 @@ pub fn tiny_config() -> ModelConfig {
             d_rope: None,
             sliding_window: None,
             use_alibi: false,
+            rope_sections: None,
         }),
         ssm: None,
         moe: None,

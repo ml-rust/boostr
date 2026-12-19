@@ -190,6 +190,40 @@ impl<R: Runtime<DType = DType>> LlamaBlock<R> {
         self.post_attention(client, &x, &normed, &attn_out, true)
     }
 
+    /// Forward with KV cache and optional 4-stream IMROPE `positions`
+    /// (`[4, seq_len]`, I32 or I64).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_kv_cache_and_positions<C>(
+        &self,
+        client: &C,
+        x: &Var<R>,
+        prev_mlp_out: Option<&Var<R>>,
+        rope: &RoPE<R>,
+        kv_cache: &mut KvCache<R>,
+        position: usize,
+        positions: Option<&Tensor<R>>,
+    ) -> Result<(Var<R>, Var<R>)>
+    where
+        C: ModelClient<R>,
+        R::Client: TensorOps<R>
+            + ScalarOps<R>
+            + ReduceOps<R>
+            + IndexingOps<R>
+            + ShapeOps<R>
+            + ActivationOps<R>
+            + BinaryOps<R>
+            + UnaryOps<R>
+            + CompareOps<R>
+            + ConditionalOps<R>
+            + DequantOps<R>,
+    {
+        let (normed, x) = self.pre_attention(client, x, prev_mlp_out)?;
+        let attn_out = self.self_attn.forward_with_kv_cache_and_positions(
+            client, &normed, rope, kv_cache, position, positions,
+        )?;
+        self.post_attention(client, &x, &normed, &attn_out, true)
+    }
+
     /// Forward with paged KV cache, accepting the previous layer's deferred
     /// MLP output. `seq_len_k` sizes the gathered KV buffer; `kv_seq_len`
     /// narrows which of those gathered keys each row attends over (`None`
@@ -262,6 +296,7 @@ impl<R: Runtime<DType = DType>> LlamaBlock<R> {
             && self.self_attn.softcap.is_none()
             && self.self_attn.clip_qkv.is_none()
             && !self.self_attn.use_alibi
+            && self.self_attn.mrope_selector.is_none()
             && plain_mlp
     }
 }

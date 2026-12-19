@@ -45,6 +45,7 @@ pub(super) fn test_attention(device: &CpuDevice) -> LlamaAttention<CpuRuntime> {
         softcap: None,
         clip_qkv: None,
         alibi_scale: 1.0,
+        mrope_selector: None,
     }
 }
 

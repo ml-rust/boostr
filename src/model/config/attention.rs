@@ -39,6 +39,10 @@ pub struct AttentionConfig {
     /// Use ALiBi position embeddings instead of RoPE (Falcon v1, BLOOM, MPT)
     #[serde(default)]
     pub use_alibi: bool,
+
+    /// Interleaved multi-section RoPE pair counts `[t, h, w, e]` (Qwen3-VL / IMROPE).
+    #[serde(default)]
+    pub rope_sections: Option<[usize; 4]>,
 }
 
 fn default_rope_theta() -> f32 {
@@ -86,6 +90,20 @@ impl AttentionConfig {
                     self.num_heads
                 ),
             });
+        }
+        if let Some(sections) = self.rope_sections {
+            let sum: usize = sections.iter().sum();
+            let half_dim = self.head_dim(hidden_size) / 2;
+            if sum == 0 {
+                return Err(Error::ModelError {
+                    reason: "rope_sections must have a non-zero sum".into(),
+                });
+            }
+            if sum > half_dim {
+                return Err(Error::ModelError {
+                    reason: format!("rope_sections sum ({sum}) exceeds head_dim / 2 ({half_dim})"),
+                });
+            }
         }
         Ok(())
     }
@@ -156,6 +174,7 @@ mod tests {
             d_rope: None,
             sliding_window: None,
             use_alibi: false,
+            rope_sections: None,
         }
     }
 

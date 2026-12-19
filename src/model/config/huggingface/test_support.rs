@@ -18,6 +18,8 @@ pub(super) fn config_with_arch(arch: &str) -> HuggingFaceConfig {
         intermediate_size: None,
         rope_theta: Some(10000.0),
         rope_parameters: None,
+        mrope_section: None,
+        mrope_interleaved: None,
         sliding_window: None,
         use_sliding_window: None,
         max_window_layers: None,

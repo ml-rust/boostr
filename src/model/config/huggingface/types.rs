@@ -57,6 +57,14 @@ pub struct HuggingFaceConfig {
     #[serde(default)]
     pub rope_parameters: Option<serde_json::Value>,
 
+    /// Top-level IMROPE section pair counts (`[t, h, w]` or `[t, h, w, e]`).
+    #[serde(default)]
+    pub mrope_section: Option<Vec<usize>>,
+
+    /// Top-level IMROPE interleaved flag.
+    #[serde(default)]
+    pub mrope_interleaved: Option<bool>,
+
     #[serde(default)]
     pub sliding_window: Option<usize>,
 
@@ -215,6 +223,10 @@ pub struct HuggingFaceRopeScaling {
     pub short_factor: Option<Vec<f32>>,
     #[serde(default)]
     pub long_factor: Option<Vec<f32>>,
+    #[serde(default)]
+    pub mrope_section: Option<Vec<usize>>,
+    #[serde(default)]
+    pub mrope_interleaved: Option<bool>,
 }
 
 impl HuggingFaceConfig {

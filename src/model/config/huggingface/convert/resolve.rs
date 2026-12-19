@@ -14,6 +14,49 @@ fn nested_f64(block: Option<&Value>, key: &str) -> Option<f64> {
 }
 
 impl HuggingFaceConfig {
+    /// IMROPE section pair counts padded to `[t, h, w, e]`.
+    ///
+    /// Checks top-level `mrope_section`, `rope_scaling.mrope_section`, and
+    /// `rope_parameters.mrope_section`. A 3-element `[t, h, w]` expands to
+    /// `[t, h, w, 0]`.
+    pub(super) fn resolved_rope_sections(&self) -> Option<[usize; 4]> {
+        if self.mrope_interleaved == Some(false) {
+            return None;
+        }
+        let from_slice = |items: &[usize]| -> Option<[usize; 4]> {
+            if items.is_empty() || items.len() > 4 {
+                return None;
+            }
+            let mut out = [0usize; 4];
+            out[..items.len()].copy_from_slice(items);
+            Some(out)
+        };
+        if let Some(items) = self.mrope_section.as_deref() {
+            return from_slice(items);
+        }
+        if let Some(rs) = self.rope_scaling.as_ref()
+            && let Some(items) = rs.mrope_section.as_deref()
+        {
+            if rs.mrope_interleaved == Some(false) {
+                return None;
+            }
+            return from_slice(items);
+        }
+        let rp = self.rope_parameters.as_ref()?;
+        if rp.get("mrope_interleaved").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        let arr = rp.get("mrope_section")?.as_array()?;
+        if arr.is_empty() || arr.len() > 4 {
+            return None;
+        }
+        let mut out = [0usize; 4];
+        for (slot, item) in out.iter_mut().zip(arr) {
+            *slot = item.as_u64()? as usize;
+        }
+        Some(out)
+    }
+
     /// The RoPE base: `rope_theta`, then a transformers v5
     /// `rope_parameters.rope_theta`, then DBRX `attn_config.rope_theta`,
     /// then 10000.
@@ -447,5 +490,68 @@ mod tests {
         assert_eq!(rs.original_max_position_embeddings, Some(4096));
         let want = (1.0 + (32.0f64).ln() / (4096.0f64).ln()).sqrt() as f32;
         assert!((rs.attention_factor.unwrap() - want).abs() < 1e-6);
+    }
+
+    #[test]
+    fn qwen3vl_mrope_section_expands_to_four_streams() {
+        let uc = parse(
+            r#"{"model_type": "qwen2", "vocab_size": 8, "hidden_size": 8,
+                "num_hidden_layers": 1, "max_position_embeddings": 64,
+                "num_attention_heads": 2,
+                "rope_scaling": {"rope_type": "default", "mrope_interleaved": true,
+                                 "mrope_section": [24, 20, 20]}}"#,
+        );
+        let attn = uc.attention.unwrap();
+        assert_eq!(attn.rope_sections, Some([24, 20, 20, 0]));
+        assert!(attn.rope_scaling.is_none());
+
+        let uc_v5 = parse(
+            r#"{"model_type": "qwen2", "vocab_size": 8, "hidden_size": 8,
+                "num_hidden_layers": 1, "max_position_embeddings": 64,
+                "num_attention_heads": 2,
+                "rope_parameters": {"rope_theta": 5000000.0, "mrope_interleaved": true,
+                                    "mrope_section": [11, 11, 10]}}"#,
+        );
+        assert_eq!(
+            uc_v5.attention.unwrap().rope_sections,
+            Some([11, 11, 10, 0])
+        );
+
+        let uc_plain = parse(
+            r#"{"model_type": "llama", "vocab_size": 8, "hidden_size": 8,
+                "num_hidden_layers": 1, "max_position_embeddings": 64,
+                "num_attention_heads": 2}"#,
+        );
+        assert_eq!(uc_plain.attention.unwrap().rope_sections, None);
+    }
+
+    #[test]
+    fn non_interleaved_mrope_returns_none() {
+        let uc_scaling = parse(
+            r#"{"model_type": "qwen2", "vocab_size": 8, "hidden_size": 8,
+                "num_hidden_layers": 1, "max_position_embeddings": 64,
+                "num_attention_heads": 2,
+                "rope_scaling": {"rope_type": "default", "mrope_interleaved": false,
+                                 "mrope_section": [24, 20, 20]}}"#,
+        );
+        assert_eq!(uc_scaling.attention.unwrap().rope_sections, None);
+
+        let uc_params = parse(
+            r#"{"model_type": "qwen2", "vocab_size": 8, "hidden_size": 8,
+                "num_hidden_layers": 1, "max_position_embeddings": 64,
+                "num_attention_heads": 2,
+                "rope_parameters": {"rope_theta": 5000000.0, "mrope_interleaved": false,
+                                    "mrope_section": [11, 11, 10]}}"#,
+        );
+        assert_eq!(uc_params.attention.unwrap().rope_sections, None);
+
+        let uc_top = parse(
+            r#"{"model_type": "qwen2", "vocab_size": 8, "hidden_size": 8,
+                "num_hidden_layers": 1, "max_position_embeddings": 64,
+                "num_attention_heads": 2,
+                "mrope_interleaved": false,
+                "mrope_section": [11, 11, 10]}"#,
+        );
+        assert_eq!(uc_top.attention.unwrap().rope_sections, None);
     }
 }

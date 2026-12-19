@@ -197,6 +197,13 @@ pub fn build_block_from_varbuilder<R: Runtime<DType = DType>>(
         });
     }
 
+    let mrope_selector = match config.attention.as_ref().and_then(|a| a.rope_sections) {
+        Some(sections) => Some(crate::ops::impl_generic::position::mrope_stream_selector::<
+            R,
+        >(sections, head_dim / 2, layer_vb.device())?),
+        None => None,
+    };
+
     Ok(LlamaBlock {
         input_layernorm,
         self_attn: LlamaAttention {
@@ -214,6 +221,7 @@ pub fn build_block_from_varbuilder<R: Runtime<DType = DType>>(
             softcap: block.attn_logit_softcap,
             clip_qkv: block.clip_qkv,
             alibi_scale: block.alibi_bias_scale.unwrap_or(1.0),
+            mrope_selector,
         },
         post_attention_layernorm,
         pre_feedforward_layernorm,
@@ -275,6 +283,12 @@ pub fn build_block_from_config<R: Runtime<DType = DType>>(
             true,
         )))
     };
+    let mrope_selector = match config.attention.as_ref().and_then(|a| a.rope_sections) {
+        Some(sections) => Some(crate::ops::impl_generic::position::mrope_stream_selector::<
+            R,
+        >(sections, head_dim / 2, device)?),
+        None => None,
+    };
     Ok(LlamaBlock {
         input_layernorm: norm()?,
         self_attn: LlamaAttention {
@@ -292,6 +306,7 @@ pub fn build_block_from_config<R: Runtime<DType = DType>>(
             softcap: None,
             clip_qkv: None,
             alibi_scale: 1.0,
+            mrope_selector,
         },
         post_attention_layernorm: Some(norm()?),
         pre_feedforward_layernorm: None,

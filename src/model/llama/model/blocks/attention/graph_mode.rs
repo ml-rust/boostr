@@ -11,6 +11,8 @@ use crate::inference::KvCache;
 #[cfg(feature = "cuda")]
 use crate::nn::MaybeQuantLinear;
 #[cfg(feature = "cuda")]
+use crate::ops::traits::position::mrope::MRopeOps;
+#[cfg(feature = "cuda")]
 use numr::autograd::{Var, var_reshape};
 
 #[cfg(feature = "cuda")]

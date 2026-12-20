@@ -250,95 +250,103 @@ extern "C" __global__ __launch_bounds__(256, 1) void quant_gemv_q4_k_q8_1(
 }
 
 // ============================================================================
-// Q4_K GEMV with multi-warp K-reduction (MWR)
+// Q4_K GEMV — warp-per-row zero-smem multi-row (MWR)
 //
-// Architecture: 4 warps cooperate on the K-dimension for 1 output column.
-// Each warp handles every 4th Q4_K block, then partial sums are reduced
-// via shared memory. This 4x improvement in K-parallelism dramatically
-// improves memory bandwidth utilization per output element.
+// Architecture: 2 warps per block, 2 output rows per warp (4 rows per block).
+// Each warp loops over K blocks, reads Q8_1 activations once per block for
+// both weight rows, and reduces each row in registers with warp_reduce_sum.
+// No shared memory and no __syncthreads().
 //
-// Grid: (N, M, 1) — one block per output column
-// Block: (128, 1, 1) — 4 warps of 32 threads
+// Grid: (ceil(N / 4), M, 1)
+// Block: (64, 1, 1) — 2 warps of 32 threads
 // ============================================================================
 
-extern "C" __global__ __launch_bounds__(128, 1) void quant_gemv_q4_k_q8_1_mwr(
+extern "C" __global__ __launch_bounds__(64, 8) void quant_gemv_q4_k_q8_1_mwr(
     const unsigned char* __restrict__ q8_act,
     const unsigned char* __restrict__ weight,
     float* __restrict__ output,
     unsigned int M, unsigned int K, unsigned int N
 ) {
-    const int warp_id = threadIdx.x / WARP_SIZE;
-    const int lane_id = threadIdx.x % WARP_SIZE;
-    const int col = blockIdx.x;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int col0 = (blockIdx.x * 2 + warp_id) * 2;
+    const int col1 = col0 + 1;
     const int m = blockIdx.y;
-    if (col >= N) return;
+    if (col0 >= (int)N) return;
+    const bool has_col1 = col1 < (int)N;
 
     const int q4k_bpr = K / 256;
     const int q8_bpr = K / 32;
 
-    const unsigned char* w_row = weight + (unsigned long long)col * q4k_bpr * 144;
+    const unsigned char* w_row0 = weight + (unsigned long long)col0 * q4k_bpr * 144;
+    const unsigned char* w_row1 = weight + (unsigned long long)col1 * q4k_bpr * 144;
     const unsigned char* q8_row = q8_act + (unsigned long long)m * q8_bpr * 36;
 
-    const int chunk = lane_id / 8;
-    const int pos = (lane_id % 8) * 4;
+    const int chunk = lane_id >> 3;
+    const int pos = (lane_id & 7) << 2;
     const int j_lo = chunk * 2;
     const int j_hi = chunk * 2 + 1;
 
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
 
-    // Each warp strides over K blocks with step NWARPS_K
-    for (int b = warp_id; b < q4k_bpr; b += NWARPS_K) {
-        const unsigned char* q4k = w_row + b * 144;
-        float d4 = __half2float(*(const __half*)q4k);
-        float dmin4 = __half2float(*(const __half*)(q4k + 2));
-        const unsigned char* sc = q4k + 4;
-        const unsigned char* qs = q4k + 16;
+    for (int b = 0; b < q4k_bpr; b++) {
+        // Load Q8_1 activation once for both rows
+        const int q8_idx_lo = b * 8 + j_lo;
+        const int q8_idx_hi = b * 8 + j_hi;
+        const float d8_lo = __half2float(*(const __half*)(q8_row + q8_idx_lo * 36));
+        const float d8_hi = __half2float(*(const __half*)(q8_row + q8_idx_hi * 36));
+        const int u_lo = *(const int*)(q8_row + q8_idx_lo * 36 + 4 + pos);
+        const int u_hi = *(const int*)(q8_row + q8_idx_hi * 36 + 4 + pos);
+        const int sumi_lo = dp4a(0x01010101, u_lo, 0);
+        const int sumi_hi = dp4a(0x01010101, u_hi, 0);
 
-        // Selective scale unpacking via 16-bit loads
-        unsigned char scale_lo, scale_hi, min_lo, min_hi;
-        unpack_scales_mwr(sc, j_lo, &scale_lo, &scale_hi, &min_lo, &min_hi);
+        // Row 0
+        {
+            const unsigned char* q4k_0 = w_row0 + b * 144;
+            const float2 dm0 = __half22float2(*(const __half2*)q4k_0);
+            unsigned char scale_lo, scale_hi, min_lo, min_hi;
+            unpack_scales_mwr(q4k_0 + 4, j_lo, &scale_lo, &scale_hi, &min_lo, &min_hi);
 
-        int v = *(const int*)(qs + lane_id * 4);
-        int v_lo = v & 0x0F0F0F0F;
-        int v_hi = (v >> 4) & 0x0F0F0F0F;
+            const int v0 = *(const int*)(q4k_0 + 16 + lane_id * 4);
+            const int dot_lo = dp4a(v0 & 0x0F0F0F0F, u_lo, 0);
+            const int dot_hi = dp4a((v0 >> 4) & 0x0F0F0F0F, u_hi, 0);
 
-        int q8_idx_lo = b * 8 + j_lo;
-        int q8_idx_hi = b * 8 + j_hi;
-        float d8_lo = __half2float(*(const __half*)(q8_row + q8_idx_lo * 36));
-        float d8_hi = __half2float(*(const __half*)(q8_row + q8_idx_hi * 36));
-        int u_lo = *(const int*)(q8_row + q8_idx_lo * 36 + 4 + pos);
-        int u_hi = *(const int*)(q8_row + q8_idx_hi * 36 + 4 + pos);
+            acc0 += dm0.x * d8_lo * (float)(dot_lo * (int)scale_lo)
+                  + dm0.x * d8_hi * (float)(dot_hi * (int)scale_hi)
+                  - dm0.y * d8_lo * (float)(sumi_lo * (int)min_lo)
+                  - dm0.y * d8_hi * (float)(sumi_hi * (int)min_hi);
+        }
 
-        int dot_lo = dp4a(v_lo, u_lo, 0);
-        int dot_hi = dp4a(v_hi, u_hi, 0);
-        int sumi_lo = dp4a(0x01010101, u_lo, 0);
-        int sumi_hi = dp4a(0x01010101, u_hi, 0);
+        // Row 1 (reuses Q8_1 activation and sumi in registers)
+        if (has_col1) {
+            const unsigned char* q4k_1 = w_row1 + b * 144;
+            const float2 dm1 = __half22float2(*(const __half2*)q4k_1);
+            unsigned char scale_lo, scale_hi, min_lo, min_hi;
+            unpack_scales_mwr(q4k_1 + 4, j_lo, &scale_lo, &scale_hi, &min_lo, &min_hi);
 
-        acc += d4 * d8_lo * (float)(dot_lo * (int)scale_lo)
-             + d4 * d8_hi * (float)(dot_hi * (int)scale_hi)
-             - dmin4 * d8_lo * (float)(sumi_lo * (int)min_lo)
-             - dmin4 * d8_hi * (float)(sumi_hi * (int)min_hi);
+            const int v1 = *(const int*)(q4k_1 + 16 + lane_id * 4);
+            const int dot_lo = dp4a(v1 & 0x0F0F0F0F, u_lo, 0);
+            const int dot_hi = dp4a((v1 >> 4) & 0x0F0F0F0F, u_hi, 0);
+
+            acc1 += dm1.x * d8_lo * (float)(dot_lo * (int)scale_lo)
+                  + dm1.x * d8_hi * (float)(dot_hi * (int)scale_hi)
+                  - dm1.y * d8_lo * (float)(sumi_lo * (int)min_lo)
+                  - dm1.y * d8_hi * (float)(sumi_hi * (int)min_hi);
+        }
     }
 
-    // Multi-warp reduction via shared memory
-    __shared__ float smem[NWARPS_K][WARP_SIZE];
-    smem[warp_id][lane_id] = acc;
-    __syncthreads();
+    acc0 = warp_reduce_sum(acc0);
+    if (has_col1) {
+        acc1 = warp_reduce_sum(acc1);
+    }
 
-    if (warp_id != 0) return;
-
-    // Warp 0 accumulates all partial sums
-    float sum = smem[0][lane_id];
-    #pragma unroll
-    for (int w = 1; w < NWARPS_K; w++)
-        sum += smem[w][lane_id];
-
-    // Final warp-level reduction
-    #pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
-        sum += __shfl_down_sync(0xFFFFFFFF, sum, offset);
-
-    if (lane_id == 0) output[m * N + col] = sum;
+    if (lane_id == 0) {
+        output[m * N + col0] = acc0;
+        if (has_col1) {
+            output[m * N + col1] = acc1;
+        }
+    }
 }
 
 // ============================================================================
@@ -992,25 +1000,26 @@ extern "C" __global__ __launch_bounds__(256, 1) void quant_gemv_q6_k_f32(
 // ============================================================================
 // Fused SwiGLU GEMV: silu(x @ gate_w) * (x @ up_w) in one kernel
 //
-// Same MWR pattern as quant_gemv_q4_k_q8_1_mwr but computes TWO dot products
-// (gate and up) sharing Q8_1 activation reads, then applies silu*mul before
-// writing. Eliminates 2 kernel launches and 1 intermediate buffer vs separate.
+// Warp-per-row zero-smem design: 4 warps per block, 1 gate+up row pair per
+// warp (4 output rows per block). Each warp loads Q8_1 activations once per
+// block for both projections and reduces in registers with warp_reduce_sum.
+// No shared memory and no __syncthreads().
 //
-// Grid: (N, M, 1), Block: (128, 1, 1) — 4 warps cooperating on K
+// Grid: (ceil(N / 4), M, 1), Block: (128, 1, 1) — 4 warps
 // ============================================================================
 
-extern "C" __global__ __launch_bounds__(128, 1) void fused_swiglu_q4k_q8_1_mwr(
+extern "C" __global__ __launch_bounds__(128, 4) void fused_swiglu_q4k_q8_1_mwr(
     const unsigned char* __restrict__ q8_act,
     const unsigned char* __restrict__ gate_weight,
     const unsigned char* __restrict__ up_weight,
     float* __restrict__ output,
     unsigned int M, unsigned int K, unsigned int N
 ) {
-    const int warp_id = threadIdx.x / WARP_SIZE;
-    const int lane_id = threadIdx.x % WARP_SIZE;
-    const int col = blockIdx.x;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int col = blockIdx.x * 4 + warp_id;
     const int m = blockIdx.y;
-    if (col >= N) return;
+    if (col >= (int)N) return;
 
     const int q4k_bpr = K / 256;
     const int q8_bpr = K / 32;
@@ -1019,89 +1028,60 @@ extern "C" __global__ __launch_bounds__(128, 1) void fused_swiglu_q4k_q8_1_mwr(
     const unsigned char* u_row = up_weight   + (unsigned long long)col * q4k_bpr * 144;
     const unsigned char* q8_row = q8_act + (unsigned long long)m * q8_bpr * 36;
 
-    const int chunk = lane_id / 8;
-    const int pos = (lane_id % 8) * 4;
+    const int chunk = lane_id >> 3;
+    const int pos = (lane_id & 7) << 2;
     const int j_lo = chunk * 2;
     const int j_hi = chunk * 2 + 1;
 
     float gate_acc = 0.0f;
     float up_acc = 0.0f;
 
-    for (int b = warp_id; b < q4k_bpr; b += NWARPS_K) {
-        // Gate weight block
-        const unsigned char* gblk = g_row + b * 144;
-        float gd4 = __half2float(*(const __half*)gblk);
-        float gdmin4 = __half2float(*(const __half*)(gblk + 2));
-        const unsigned char* gsc = gblk + 4;
-        const unsigned char* gqs = gblk + 16;
-
-        // Up weight block
-        const unsigned char* ublk = u_row + b * 144;
-        float ud4 = __half2float(*(const __half*)ublk);
-        float udmin4 = __half2float(*(const __half*)(ublk + 2));
-        const unsigned char* usc = ublk + 4;
-        const unsigned char* uqs = ublk + 16;
-
+    for (int b = 0; b < q4k_bpr; b++) {
         // Shared Q8_1 activation (read ONCE for both projections)
-        int q8_idx_lo = b * 8 + j_lo;
-        int q8_idx_hi = b * 8 + j_hi;
-        float d8_lo = __half2float(*(const __half*)(q8_row + q8_idx_lo * 36));
-        float d8_hi = __half2float(*(const __half*)(q8_row + q8_idx_hi * 36));
-        int u_lo = *(const int*)(q8_row + q8_idx_lo * 36 + 4 + pos);
-        int u_hi = *(const int*)(q8_row + q8_idx_hi * 36 + 4 + pos);
-        int sumi_lo = dp4a(0x01010101, u_lo, 0);
-        int sumi_hi = dp4a(0x01010101, u_hi, 0);
+        const int q8_idx_lo = b * 8 + j_lo;
+        const int q8_idx_hi = b * 8 + j_hi;
+        const float d8_lo = __half2float(*(const __half*)(q8_row + q8_idx_lo * 36));
+        const float d8_hi = __half2float(*(const __half*)(q8_row + q8_idx_hi * 36));
+        const int u_lo = *(const int*)(q8_row + q8_idx_lo * 36 + 4 + pos);
+        const int u_hi = *(const int*)(q8_row + q8_idx_hi * 36 + 4 + pos);
+        const int sumi_lo = dp4a(0x01010101, u_lo, 0);
+        const int sumi_hi = dp4a(0x01010101, u_hi, 0);
 
         // Gate projection dot product
         {
+            const unsigned char* gblk = g_row + b * 144;
+            const float2 gdm = __half22float2(*(const __half2*)gblk);
             unsigned char scale_lo, scale_hi, min_lo, min_hi;
-            unpack_scales_mwr(gsc, j_lo, &scale_lo, &scale_hi, &min_lo, &min_hi);
-            int v = *(const int*)(gqs + lane_id * 4);
-            int dot_lo = dp4a(v & 0x0F0F0F0F, u_lo, 0);
-            int dot_hi = dp4a((v >> 4) & 0x0F0F0F0F, u_hi, 0);
-            gate_acc += gd4 * d8_lo * (float)(dot_lo * (int)scale_lo)
-                      + gd4 * d8_hi * (float)(dot_hi * (int)scale_hi)
-                      - gdmin4 * d8_lo * (float)(sumi_lo * (int)min_lo)
-                      - gdmin4 * d8_hi * (float)(sumi_hi * (int)min_hi);
+            unpack_scales_mwr(gblk + 4, j_lo, &scale_lo, &scale_hi, &min_lo, &min_hi);
+            const int v = *(const int*)(gblk + 16 + lane_id * 4);
+            const int dot_lo = dp4a(v & 0x0F0F0F0F, u_lo, 0);
+            const int dot_hi = dp4a((v >> 4) & 0x0F0F0F0F, u_hi, 0);
+            gate_acc += gdm.x * d8_lo * (float)(dot_lo * (int)scale_lo)
+                      + gdm.x * d8_hi * (float)(dot_hi * (int)scale_hi)
+                      - gdm.y * d8_lo * (float)(sumi_lo * (int)min_lo)
+                      - gdm.y * d8_hi * (float)(sumi_hi * (int)min_hi);
         }
 
         // Up projection dot product
         {
+            const unsigned char* ublk = u_row + b * 144;
+            const float2 udm = __half22float2(*(const __half2*)ublk);
             unsigned char scale_lo, scale_hi, min_lo, min_hi;
-            unpack_scales_mwr(usc, j_lo, &scale_lo, &scale_hi, &min_lo, &min_hi);
-            int v = *(const int*)(uqs + lane_id * 4);
-            int dot_lo = dp4a(v & 0x0F0F0F0F, u_lo, 0);
-            int dot_hi = dp4a((v >> 4) & 0x0F0F0F0F, u_hi, 0);
-            up_acc += ud4 * d8_lo * (float)(dot_lo * (int)scale_lo)
-                    + ud4 * d8_hi * (float)(dot_hi * (int)scale_hi)
-                    - udmin4 * d8_lo * (float)(sumi_lo * (int)min_lo)
-                    - udmin4 * d8_hi * (float)(sumi_hi * (int)min_hi);
+            unpack_scales_mwr(ublk + 4, j_lo, &scale_lo, &scale_hi, &min_lo, &min_hi);
+            const int v = *(const int*)(ublk + 16 + lane_id * 4);
+            const int dot_lo = dp4a(v & 0x0F0F0F0F, u_lo, 0);
+            const int dot_hi = dp4a((v >> 4) & 0x0F0F0F0F, u_hi, 0);
+            up_acc += udm.x * d8_lo * (float)(dot_lo * (int)scale_lo)
+                    + udm.x * d8_hi * (float)(dot_hi * (int)scale_hi)
+                    - udm.y * d8_lo * (float)(sumi_lo * (int)min_lo)
+                    - udm.y * d8_hi * (float)(sumi_hi * (int)min_hi);
         }
     }
 
-    // Multi-warp reduction via shared memory (2 accumulators)
-    __shared__ float smem[2][NWARPS_K][WARP_SIZE];
-    smem[0][warp_id][lane_id] = gate_acc;
-    smem[1][warp_id][lane_id] = up_acc;
-    __syncthreads();
+    const float gate_sum = warp_reduce_sum(gate_acc);
+    const float up_sum = warp_reduce_sum(up_acc);
 
-    if (warp_id != 0) return;
-
-    float gate_sum = smem[0][0][lane_id];
-    float up_sum = smem[1][0][lane_id];
-    #pragma unroll
-    for (int w = 1; w < NWARPS_K; w++) {
-        gate_sum += smem[0][w][lane_id];
-        up_sum += smem[1][w][lane_id];
-    }
-
-    #pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-        gate_sum += __shfl_down_sync(0xFFFFFFFF, gate_sum, offset);
-        up_sum += __shfl_down_sync(0xFFFFFFFF, up_sum, offset);
-    }
-
-    if (lane_id == 0) output[m * N + col] = silu_f(gate_sum) * up_sum;
+    if (lane_id == 0) output[m * N + col] = (gate_sum / (1.0f + expf(-gate_sum))) * up_sum;
 }
 
 // ============================================================================

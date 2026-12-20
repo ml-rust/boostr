@@ -277,7 +277,12 @@ pub(in crate::quant::cuda::quant_matmul) fn dispatch_gemv(
         // more blocks resident per SM. This mirrors `mwr_nwarps_ntok` in
         // gemv/common.cuh; the two must agree, because the kernel sizes its
         // reduction's shared array from it.
-        let block_threads = if tokens_per_block >= 8 { 64 } else { 128 };
+        let block_threads =
+            if tokens_per_block >= 8 || (format == QuantFormat::Q4K && tokens_per_block == 1) {
+                64
+            } else {
+                128
+            };
 
         // Output columns per block. Every batched kernel here covers one,
         // except Q8_0's token-batched tiles, which cover two: with a token
@@ -287,12 +292,15 @@ pub(in crate::quant::cuda::quant_matmul) fn dispatch_gemv(
         // extent is `ceil(N / 2)`. Mirrors `mwr_rows_ntok` in gemv/common.cuh;
         // the two must agree or the grid and the kernel disagree on which
         // output columns a block owns. Q8_0 at `tokens_per_block == 1` is the
-        // `_r4` single-token kernel, four columns per block. The three
-        // lowbit formats at `tokens_per_block == 1` cover `LOWBIT_GEMV_ROWS`, the ROWS
-        // the kernel picked above was compiled with.
+        // `_r4` single-token kernel, four columns per block. Q4_K at
+        // `tokens_per_block == 1` uses two warps with two rows per warp (four
+        // columns per block). The three lowbit formats at
+        // `tokens_per_block == 1` cover `LOWBIT_GEMV_ROWS`, the ROWS the
+        // kernel picked above was compiled with.
         let rows_per_block: u32 = match format {
             QuantFormat::Q8_0 if tokens_per_block >= 2 => 2,
             QuantFormat::Q8_0 => 4,
+            QuantFormat::Q4K if tokens_per_block == 1 => 4,
             QuantFormat::PQ2_0 | QuantFormat::Q2_0 | QuantFormat::Q1_0 if tokens_per_block == 1 => {
                 LOWBIT_GEMV_ROWS
             }

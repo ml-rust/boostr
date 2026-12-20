@@ -18,6 +18,7 @@ use numr::autograd::{Var, var_reshape};
 #[cfg(feature = "cuda")]
 impl LlamaAttention<numr::runtime::cuda::CudaRuntime> {
     /// Graph-mode attention forward — all CUDA ops, stable addresses.
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub fn forward_graph_mode(
         &self,

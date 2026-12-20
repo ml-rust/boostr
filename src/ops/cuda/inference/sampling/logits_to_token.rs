@@ -65,6 +65,80 @@ pub(super) fn logits_to_token_into(
 
     let module =
         kernels::get_or_load_module(client.context(), device_index, LOGITS_TO_TOKEN_MODULE)?;
+
+    let logits_ptr = logits.ptr();
+    let probs_ptr = scratch.probs.ptr();
+    let output_ptr = scratch.output.ptr();
+    // The logits hold `seq_len * vocab_size` values, and `vocab_size` fits an i32.
+    let seq_len_i32 = i32::try_from(seq_len)
+        .ok()
+        .filter(|s| s.checked_mul(vocab_size_i32).is_some())
+        .ok_or_else(|| Error::InvalidArgument {
+            arg: "logits",
+            reason: format!(
+                "logits_to_token: {seq_len} positions of {vocab_size} logits pass the kernel's \
+                 i32 offset limit — pass only the last position"
+            ),
+        })?;
+
+    // 2-stage multi-block warp-shuffle greedy argmax fast path.
+    // Reuses `scratch.probs` for `g` partial f32 values followed by `g` partial i32 ids.
+    if temperature == 0.0f32 && num_unique == 0 && vocab_size >= 512 {
+        let g = vocab_size.div_ceil(1024).clamp(1, 128) as u32;
+        debug_assert!(vocab_size >= 2 * g as usize);
+        let g_i32 = g as i32;
+        let partial_vals_ptr = probs_ptr;
+        let partial_ids_ptr = probs_ptr + (g as u64) * 4;
+
+        let stage1_func = kernels::get_kernel_function(&module, "logits_argmax_stage1_kernel")?;
+        let stage2_func = kernels::get_kernel_function(&module, "logits_argmax_stage2_kernel")?;
+
+        let stage1_cfg = LaunchConfig {
+            grid_dim: (g, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let stage2_cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+
+        // SAFETY: `logits_argmax_stage1_kernel` takes `(logits_raw, partial_vals, partial_ids,
+        // seq_len, vocab_size, dtype)`. `logits` is contiguous `[1, seq_len, vocab_size]` with
+        // `seq_len * vocab_size` fitting `i32` and dtype matching `dtype_code`. `scratch.probs`
+        // holds at least `vocab_size >= 2 * g` f32 elements (4-byte aligned), partitioned into
+        // `g` f32 values at `partial_vals_ptr` and `g` i32 ids at `partial_ids_ptr`.
+        unsafe {
+            let mut builder = client.stream().launch_builder(&stage1_func);
+            builder.arg(&logits_ptr);
+            builder.arg(&partial_vals_ptr);
+            builder.arg(&partial_ids_ptr);
+            builder.arg(&seq_len_i32);
+            builder.arg(&vocab_size_i32);
+            builder.arg(&dtype_code);
+            builder.launch(stage1_cfg).map_err(|e| Error::KernelError {
+                reason: format!("logits_argmax_stage1_kernel launch failed: {:?}", e),
+            })?;
+        }
+
+        // SAFETY: `logits_argmax_stage2_kernel` takes `(partial_vals, partial_ids, num_blocks,
+        // output)`. `partial_vals_ptr` and `partial_ids_ptr` hold `g` entries written by stage 1
+        // on the same stream, and `scratch.output` holds at least 1 i64 element.
+        unsafe {
+            let mut builder = client.stream().launch_builder(&stage2_func);
+            builder.arg(&partial_vals_ptr);
+            builder.arg(&partial_ids_ptr);
+            builder.arg(&g_i32);
+            builder.arg(&output_ptr);
+            builder.launch(stage2_cfg).map_err(|e| Error::KernelError {
+                reason: format!("logits_argmax_stage2_kernel launch failed: {:?}", e),
+            })?;
+        }
+
+        return Ok(());
+    }
+
     let func = kernels::get_kernel_function(&module, "logits_to_token_kernel")?;
 
     // Draw into scratch.random instead of allocating a fresh tensor
@@ -82,23 +156,9 @@ pub(super) fn logits_to_token_into(
         shared_mem_bytes: shared_mem,
     };
 
-    let logits_ptr = logits.ptr();
-    let probs_ptr = scratch.probs.ptr();
     let ids_ptr = token_ids.ptr();
     let counts_ptr = token_counts.ptr();
-    let output_ptr = scratch.output.ptr();
     let rand_ptr = scratch.random.ptr();
-    // The logits hold `seq_len * vocab_size` values, and `vocab_size` fits an i32.
-    let seq_len_i32 = i32::try_from(seq_len)
-        .ok()
-        .filter(|s| s.checked_mul(vocab_size_i32).is_some())
-        .ok_or_else(|| Error::InvalidArgument {
-            arg: "logits",
-            reason: format!(
-                "logits_to_token: {seq_len} positions of {vocab_size} logits pass the kernel's \
-                 i32 offset limit — pass only the last position"
-            ),
-        })?;
 
     // SAFETY: the seventeen args match `logits_to_token_kernel` in order and type: a
     // device pointer to the contiguous `[1, seq_len, vocab_size]` logits in the dtype
@@ -342,5 +402,52 @@ mod tests {
         let second_id: Vec<i64> = scratch.output.to_vec();
 
         assert_eq!(first_id, second_id);
+    }
+
+    #[test]
+    fn greedy_fast_path_argmax_tie_break_and_all_nan() {
+        let Some(cuda) = cuda_setup() else { return };
+        let (client, device) = (&cuda.client, &cuda.device);
+        let vocab_size = 1024usize;
+        let token_ids = Tensor::<CudaRuntime>::from_slice(&[0i64], &[1], device).expect("ids");
+        let token_counts = Tensor::<CudaRuntime>::from_slice(&[1i32], &[1], device).expect("cnt");
+        let scratch = SamplingScratch::<CudaRuntime>::new(vocab_size, device).expect("scratch");
+
+        let run_greedy = |data: &[f32]| -> i64 {
+            let logits = Tensor::<CudaRuntime>::from_slice(data, &[1, 1, vocab_size], device)
+                .expect("logits");
+            client
+                .logits_to_token_into(
+                    &logits,
+                    &token_ids,
+                    &token_counts,
+                    0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0,
+                    1.0,
+                    0.0,
+                    None,
+                    &scratch,
+                )
+                .expect("greedy fast path");
+            let out: Vec<i64> = scratch.output.to_vec();
+            out[0]
+        };
+
+        // Exact argmax
+        let mut data = vec![-1.0f32; vocab_size];
+        data[777] = 5.5;
+        assert_eq!(run_greedy(&data), 777);
+
+        // Lowest-id tie-break
+        data[312] = 5.5;
+        assert_eq!(run_greedy(&data), 312);
+
+        // All-NaN falls back to token 0
+        let all_nan = vec![f32::NAN; vocab_size];
+        assert_eq!(run_greedy(&all_nan), 0);
     }
 }

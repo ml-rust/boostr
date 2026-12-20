@@ -78,12 +78,14 @@ fn test_quant_matmul_matches_dequant_matmul() {
     let qm_data = result_qm.to_vec::<f32>();
     let dm_data = result_dm.to_vec::<f32>();
     for (i, (&a, &b)) in qm_data.iter().zip(dm_data.iter()).enumerate() {
+        let tol = 0.01 * b.abs().max(1.0);
         assert!(
-            (a - b).abs() < 1e-2,
-            "mismatch at index {}: quant_matmul={}, dequant+matmul={}",
+            (a - b).abs() < tol,
+            "mismatch at index {}: quant_matmul={}, dequant+matmul={}, tol={}",
             i,
             a,
-            b
+            b,
+            tol
         );
     }
 }

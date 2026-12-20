@@ -6,7 +6,8 @@
 
 use crate::error::Result;
 use crate::ops::impl_generic::architecture::gated_delta_net::{
-    gdn_chunk_backward_impl, gdn_chunk_prefill_impl, gdn_step_from_conv_impl, gdn_step_impl,
+    causal_conv1d_silu_step_inplace_impl, gdn_chunk_backward_impl, gdn_chunk_prefill_impl,
+    gdn_step_from_conv_impl, gdn_step_from_conv_inplace_impl, gdn_step_impl,
 };
 use crate::ops::traits::architecture::gated_delta_net::{GatedDeltaNetOps, GdnGrads};
 use numr::runtime::wgpu::{WgpuClient, WgpuRuntime};
@@ -81,6 +82,33 @@ impl GatedDeltaNetOps<WgpuRuntime> for WgpuClient {
         eps: f32,
     ) -> Result<(Tensor<WgpuRuntime>, Tensor<WgpuRuntime>)> {
         gdn_step_from_conv_impl(
+            self, qkv, alpha_raw, beta_raw, dt_bias, ssm_a, state, h_k, key_dim, value_dim, eps,
+        )
+    }
+
+    fn causal_conv1d_silu_step_inplace(
+        &self,
+        qkv: &Tensor<WgpuRuntime>,
+        conv_weight: &Tensor<WgpuRuntime>,
+        conv_state: &Tensor<WgpuRuntime>,
+    ) -> Result<Tensor<WgpuRuntime>> {
+        causal_conv1d_silu_step_inplace_impl(self, qkv, conv_weight, conv_state)
+    }
+
+    fn gdn_step_from_conv_inplace(
+        &self,
+        qkv: &Tensor<WgpuRuntime>,
+        alpha_raw: &Tensor<WgpuRuntime>,
+        beta_raw: &Tensor<WgpuRuntime>,
+        dt_bias: &Tensor<WgpuRuntime>,
+        ssm_a: &Tensor<WgpuRuntime>,
+        state: &Tensor<WgpuRuntime>,
+        h_k: usize,
+        key_dim: usize,
+        value_dim: usize,
+        eps: f32,
+    ) -> Result<Tensor<WgpuRuntime>> {
+        gdn_step_from_conv_inplace_impl(
             self, qkv, alpha_raw, beta_raw, dt_bias, ssm_a, state, h_k, key_dim, value_dim, eps,
         )
     }

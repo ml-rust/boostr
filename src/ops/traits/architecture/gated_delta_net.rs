@@ -194,4 +194,46 @@ pub trait GatedDeltaNetOps<R: Runtime> {
         value_dim: usize,
         eps: f32,
     ) -> Result<(Tensor<R>, Tensor<R>)>;
+
+    /// Single-token causal depthwise conv1d followed by SiLU, updating
+    /// `conv_state` in place.
+    ///
+    /// # Layout
+    ///
+    /// - `qkv`: `[batch, 1, qkv_dim]`
+    /// - `conv_weight`: `[qkv_dim, 1, kernel_size]`
+    /// - `conv_state`: contiguous `[batch, qkv_dim, kernel_size - 1]`
+    ///
+    /// Shifts each lane's window left by 1, appends `qkv`, writes the updated
+    /// window back into `conv_state` in place, and returns `silu(conv_out)` of
+    /// shape `[batch, 1, qkv_dim]`.
+    fn causal_conv1d_silu_step_inplace(
+        &self,
+        qkv: &Tensor<R>,
+        conv_weight: &Tensor<R>,
+        conv_state: &Tensor<R>,
+    ) -> Result<Tensor<R>>;
+
+    /// Single-token recurrence from the post-SiLU conv output and the raw
+    /// gate projections, updating `state` in place. `seq` must be 1.
+    ///
+    /// Same math and layout as [`gdn_step_from_conv`](Self::gdn_step_from_conv),
+    /// except `state` must be contiguous and is updated in place without
+    /// changing its buffer address.
+    ///
+    /// Returns `o: [batch, 1, H_v, S_v]`.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_step_from_conv_inplace(
+        &self,
+        qkv: &Tensor<R>,
+        alpha_raw: &Tensor<R>,
+        beta_raw: &Tensor<R>,
+        dt_bias: &Tensor<R>,
+        ssm_a: &Tensor<R>,
+        state: &Tensor<R>,
+        h_k: usize,
+        key_dim: usize,
+        value_dim: usize,
+        eps: f32,
+    ) -> Result<Tensor<R>>;
 }

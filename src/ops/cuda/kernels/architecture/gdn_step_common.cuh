@@ -121,4 +121,40 @@ __device__ __forceinline__ void gdn_step_column(
     *oj = acc;
 }
 
+// In-place variant of `gdn_step_column`: reads and writes the same column
+// pointer `s_col` without aliasing `__restrict__` qualifiers. Each thread
+// owns column `j` exclusively, so reads and writes never race across threads.
+template <int SK>
+__device__ __forceinline__ void gdn_step_column_inplace(
+    const float* __restrict__ k_s,
+    const float* __restrict__ qs_s,
+    float* __restrict__ s_col,
+    int s_v,
+    float dec,
+    float beta,
+    float vj,
+    float* __restrict__ oj
+) {
+    float col[SK];
+    float sk = 0.0f;
+#pragma unroll
+    for (int i = 0; i < SK; ++i) {
+        const float s = __fmul_rn(s_col[(size_t)i * s_v], dec);
+        col[i] = s;
+        sk = fmaf(k_s[i], s, sk);
+    }
+
+    const float d = __fmul_rn(__fsub_rn(vj, sk), beta);
+
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < SK; ++i) {
+        const float s2 = fmaf(k_s[i], d, col[i]);
+        s_col[(size_t)i * s_v] = s2;
+        acc = fmaf(qs_s[i], s2, acc);
+    }
+
+    *oj = acc;
+}
+
 #endif // GDN_STEP_COMMON_CUH

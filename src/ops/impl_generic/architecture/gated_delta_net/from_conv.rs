@@ -9,10 +9,11 @@
 
 use super::common::check_gdn_conv_shapes;
 use crate::error::{Error, Result};
+use crate::nn::causal_conv1d;
 use crate::ops::traits::architecture::gated_delta_net::GatedDeltaNetOps;
 use numr::dtype::DType;
-use numr::ops::{ActivationOps, BinaryOps, NormalizationOps, ShapeOps};
-use numr::runtime::Runtime;
+use numr::ops::{ActivationOps, BinaryOps, ConvOps, NormalizationOps, ShapeOps};
+use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
 /// `qkv[.., start .. start + len]` reshaped to `shape`.
@@ -90,6 +91,104 @@ where
     let g = client.mul(&g, ssm_a)?;
 
     client.gdn_step(&q, &k, &v, &g, &beta, state)
+}
+
+/// Generic fallback for [`GatedDeltaNetOps::causal_conv1d_silu_step_inplace`].
+///
+/// Transposes `[B, 1, C]` to `[B, C, 1]`, runs [`causal_conv1d`] and `silu`,
+/// transposes back to `[B, 1, C]`, and copies the updated window back into
+/// `conv_state` in place (preserving its buffer address).
+pub fn causal_conv1d_silu_step_inplace_impl<R, C>(
+    client: &C,
+    qkv: &Tensor<R>,
+    conv_weight: &Tensor<R>,
+    conv_state: &Tensor<R>,
+) -> Result<Tensor<R>>
+where
+    R: Runtime<DType = DType>,
+    C: RuntimeClient<R> + ConvOps<R> + ActivationOps<R> + BinaryOps<R> + ShapeOps<R>,
+{
+    let qs = qkv.shape();
+    if qs.len() != 3 || qs[1] != 1 {
+        return Err(Error::InvalidArgument {
+            arg: "qkv",
+            reason: format!(
+                "causal_conv1d_silu_step_inplace expects [batch, 1, qkv_dim], got {qs:?}"
+            ),
+        });
+    }
+    let (batch, channels) = (qs[0], qs[2]);
+    let ws = conv_weight.shape();
+    if ws.len() != 3 || ws[0] != channels || ws[1] != 1 || ws[2] == 0 {
+        return Err(Error::InvalidArgument {
+            arg: "conv_weight",
+            reason: format!(
+                "causal_conv1d_silu_step_inplace expects [{channels}, 1, kernel >= 1], got {ws:?}"
+            ),
+        });
+    }
+    let kernel = ws[2];
+    let want_state = [batch, channels, kernel - 1];
+    if conv_state.shape() != want_state {
+        return Err(Error::InvalidArgument {
+            arg: "conv_state",
+            reason: format!(
+                "causal_conv1d_silu_step_inplace expects {want_state:?}, got {:?}",
+                conv_state.shape()
+            ),
+        });
+    }
+    if !conv_state.is_contiguous() {
+        return Err(Error::InvalidArgument {
+            arg: "conv_state",
+            reason: "causal_conv1d_silu_step_inplace requires contiguous conv_state".into(),
+        });
+    }
+
+    let qkv_ncl = qkv.transpose(1, 2)?.contiguous()?;
+    let (conv_out, new_window) = causal_conv1d(client, &qkv_ncl, conv_weight, None, conv_state)?;
+    let conv_out = client.silu(&conv_out)?;
+    let out = conv_out.transpose(1, 2)?.contiguous()?;
+    if kernel > 1 {
+        client.copy_into(conv_state, &new_window)?;
+    }
+    Ok(out)
+}
+
+/// Generic fallback for [`GatedDeltaNetOps::gdn_step_from_conv_inplace`].
+///
+/// Checks `state` is contiguous, calls [`gdn_step_from_conv_impl`], copies the
+/// updated state back into `state` in place (preserving its buffer address),
+/// and returns `o`.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_step_from_conv_inplace_impl<R, C>(
+    client: &C,
+    qkv: &Tensor<R>,
+    alpha_raw: &Tensor<R>,
+    beta_raw: &Tensor<R>,
+    dt_bias: &Tensor<R>,
+    ssm_a: &Tensor<R>,
+    state: &Tensor<R>,
+    h_k: usize,
+    key_dim: usize,
+    value_dim: usize,
+    eps: f32,
+) -> Result<Tensor<R>>
+where
+    R: Runtime<DType = DType>,
+    C: GatedDeltaNetOps<R> + ActivationOps<R> + BinaryOps<R> + NormalizationOps<R> + ShapeOps<R>,
+{
+    if !state.is_contiguous() {
+        return Err(Error::InvalidArgument {
+            arg: "state",
+            reason: "gdn_step_from_conv_inplace requires contiguous state".into(),
+        });
+    }
+    let (o, new_state) = gdn_step_from_conv_impl(
+        client, qkv, alpha_raw, beta_raw, dt_bias, ssm_a, state, h_k, key_dim, value_dim, eps,
+    )?;
+    client.copy_into(state, &new_state)?;
+    Ok(o)
 }
 
 #[cfg(test)]

@@ -15,6 +15,8 @@ pub mod ut_transform;
 pub use chunk::gdn_chunk_prefill_impl;
 pub use chunk_bwd::gdn_chunk_backward_impl;
 pub use common::{GdnConvDims, GdnDims, check_gdn_conv_shapes, check_gdn_shapes};
-pub use from_conv::gdn_step_from_conv_impl;
+pub use from_conv::{
+    causal_conv1d_silu_step_inplace_impl, gdn_step_from_conv_impl, gdn_step_from_conv_inplace_impl,
+};
 pub use recurrent_bwd::gdn_recurrent_backward;
 pub use step::gdn_step_impl;

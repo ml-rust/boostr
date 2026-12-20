@@ -68,6 +68,52 @@ impl<R: Runtime<DType = DType>> GdnBlock<R> {
         Ok(out)
     }
 
+    /// Run the input projections shared by eager and graph-mode forwards:
+    /// `attn_qkv` and `attn_gate` (batched so any shared Hadamard rotation
+    /// runs once), the raw `ssm_alpha`/`ssm_beta` gates, and `ssm_a`
+    /// (`-exp(A_log)`).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn project_qkv_gate_alpha_beta<C>(
+        &self,
+        client: &C,
+        x: &Var<R>,
+    ) -> Result<(Var<R>, Var<R>, Tensor<R>, Tensor<R>, Tensor<R>)>
+    where
+        C: ModelClient<R> + ConvOps<R> + FwhtOps<R>,
+        R::Client: TensorOps<R>
+            + ScalarOps<R>
+            + ReduceOps<R>
+            + IndexingOps<R>
+            + ShapeOps<R>
+            + ActivationOps<R>
+            + BinaryOps<R>
+            + UnaryOps<R>
+            + CompareOps<R>
+            + ConditionalOps<R>
+            + ConvOps<R>
+            + DequantOps<R>,
+    {
+        // 1. Projections. `attn_qkv` and `attn_gate` share `x`, so they run
+        // through one `forward_batch` call: any Hadamard rotation the two
+        // share runs once, and each fuses into one `quant_matmul_batch`.
+        let mut projected =
+            MaybeRotatedLinear::forward_batch(&[&self.attn_qkv, &self.attn_gate], client, x)?
+                .into_iter();
+        let qkv = projected.next().ok_or_else(|| Error::ModelError {
+            reason: "gdn: forward_batch returned no attn_qkv output".to_string(),
+        })?;
+        let z = projected.next().ok_or_else(|| Error::ModelError {
+            reason: "gdn: forward_batch returned no attn_gate output".to_string(),
+        })?;
+
+        // 2. Raw gate projections, one launch when both are dense; `alpha`
+        // and `beta_raw` are views into its output. `ssm_a` holds
+        // `-exp(A_log)`: the loaded tensor, or `-exp(a_log)` once trainable.
+        let (alpha, beta_raw) = self.gates.forward(client, x)?;
+        let ssm_a = self.decay(client)?;
+        Ok((qkv, z, alpha, beta_raw, ssm_a))
+    }
+
     /// The block math over an explicit left context: `conv_state`
     /// `[batch, qkv_dim, conv_kernel - 1]` and `ssm_state`
     /// `[batch, value_heads, S, S]`. Returns the output plus the new conv
@@ -117,24 +163,7 @@ impl<R: Runtime<DType = DType>> GdnBlock<R> {
         let key_dim = cfg.key_dim();
         let value_dim = cfg.value_dim();
 
-        // 1. Projections. `attn_qkv` and `attn_gate` share `x`, so they run
-        // through one `forward_batch` call: any Hadamard rotation the two
-        // share runs once, and each fuses into one `quant_matmul_batch`.
-        let mut projected =
-            MaybeRotatedLinear::forward_batch(&[&self.attn_qkv, &self.attn_gate], client, x)?
-                .into_iter();
-        let qkv = projected.next().ok_or_else(|| Error::ModelError {
-            reason: "gdn: forward_batch returned no attn_qkv output".to_string(),
-        })?;
-        let z = projected.next().ok_or_else(|| Error::ModelError {
-            reason: "gdn: forward_batch returned no attn_gate output".to_string(),
-        })?;
-
-        // 2. Raw gate projections, one launch when both are dense; `alpha`
-        // and `beta_raw` are views into its output. `ssm_a` holds
-        // `-exp(A_log)`: the loaded tensor, or `-exp(a_log)` once trainable.
-        let (alpha, beta_raw) = self.gates.forward(client, x)?;
-        let ssm_a = self.decay(client)?;
+        let (qkv, z, alpha, beta_raw, ssm_a) = self.project_qkv_gate_alpha_beta(client, x)?;
 
         // 3. Causal conv with the carried window, then SiLU.
         let qkv_ncl = qkv
@@ -442,5 +471,100 @@ pub(super) mod tests {
                 .forward(&client, &Var::new(x, false), &mut state)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn inplace_ops_match_forward_core_and_preserve_state_ptrs() {
+        use crate::ops::traits::architecture::gated_delta_net::GatedDeltaNetOps;
+
+        let (client, device) = cpu_setup();
+        let block = block(&device, 0x6d4e_0006, false);
+        let cfg = block.config().clone();
+        let x = Lcg(23).tensor(&device, &[1, 4, HIDDEN], 1.0);
+
+        let ref_state = GdnState::<CpuRuntime>::zeros(&cfg, 1, DType::F32, &device).unwrap();
+        let inplace_state = GdnState::<CpuRuntime>::zeros(&cfg, 1, DType::F32, &device).unwrap();
+        let conv_ptr = inplace_state.conv().ptr();
+        let ssm_ptr = inplace_state.ssm().ptr();
+
+        for step in 0..4 {
+            let xt = Var::new(x.narrow(1, step, 1).unwrap().contiguous().unwrap(), false);
+
+            // Reference: forward_core + update_shared
+            let (ref_out, ref_win, ref_ssm) = block
+                .forward_core(&client, &xt, ref_state.conv(), ref_state.ssm())
+                .unwrap();
+            ref_state
+                .update_shared(&client, &ref_win, &ref_ssm)
+                .unwrap();
+
+            // In-place path (same sequence as graph_mode.rs)
+            let (qkv, z, alpha, beta_raw, ssm_a) =
+                block.project_qkv_gate_alpha_beta(&client, &xt).unwrap();
+            let conv_out = client
+                .causal_conv1d_silu_step_inplace(
+                    qkv.tensor(),
+                    block.conv_weight.tensor(),
+                    inplace_state.conv(),
+                )
+                .unwrap();
+            let o = client
+                .gdn_step_from_conv_inplace(
+                    &conv_out,
+                    &alpha,
+                    &beta_raw,
+                    block.ssm_dt_bias.tensor(),
+                    &ssm_a,
+                    inplace_state.ssm(),
+                    cfg.key_heads,
+                    cfg.key_dim(),
+                    cfg.value_dim(),
+                    cfg.rms_eps,
+                )
+                .unwrap();
+            let z = z
+                .tensor()
+                .contiguous()
+                .unwrap()
+                .reshape(&[1, 1, cfg.value_heads, cfg.state_size])
+                .unwrap();
+            let o = block
+                .norm
+                .forward(&client, &Var::new(o, false), &Var::new(z, false))
+                .unwrap();
+            let o = o
+                .tensor()
+                .contiguous()
+                .unwrap()
+                .reshape(&[1, 1, cfg.value_dim()])
+                .unwrap();
+            let inplace_out = block.ssm_out.forward(&client, &Var::new(o, false)).unwrap();
+
+            assert_eq!(
+                inplace_state.conv().ptr(),
+                conv_ptr,
+                "step {step}: conv ptr changed"
+            );
+            assert_eq!(
+                inplace_state.ssm().ptr(),
+                ssm_ptr,
+                "step {step}: ssm ptr changed"
+            );
+            assert_eq!(
+                inplace_out.tensor().to_vec::<f32>(),
+                ref_out.tensor().to_vec::<f32>(),
+                "step {step}: output mismatch"
+            );
+            assert_eq!(
+                inplace_state.conv().to_vec::<f32>(),
+                ref_state.conv().to_vec::<f32>(),
+                "step {step}: conv state mismatch"
+            );
+            assert_eq!(
+                inplace_state.ssm().to_vec::<f32>(),
+                ref_state.ssm().to_vec::<f32>(),
+                "step {step}: ssm state mismatch"
+            );
+        }
     }
 }

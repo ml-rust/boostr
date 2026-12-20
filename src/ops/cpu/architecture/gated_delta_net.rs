@@ -6,7 +6,8 @@
 
 use crate::error::Result;
 use crate::ops::impl_generic::architecture::gated_delta_net::{
-    gdn_chunk_backward_impl, gdn_chunk_prefill_impl, gdn_step_from_conv_impl, gdn_step_impl,
+    causal_conv1d_silu_step_inplace_impl, gdn_chunk_backward_impl, gdn_chunk_prefill_impl,
+    gdn_step_from_conv_impl, gdn_step_from_conv_inplace_impl, gdn_step_impl,
 };
 use crate::ops::traits::architecture::gated_delta_net::{GatedDeltaNetOps, GdnGrads};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -81,6 +82,33 @@ impl GatedDeltaNetOps<CpuRuntime> for CpuClient {
         eps: f32,
     ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
         gdn_step_from_conv_impl(
+            self, qkv, alpha_raw, beta_raw, dt_bias, ssm_a, state, h_k, key_dim, value_dim, eps,
+        )
+    }
+
+    fn causal_conv1d_silu_step_inplace(
+        &self,
+        qkv: &Tensor<CpuRuntime>,
+        conv_weight: &Tensor<CpuRuntime>,
+        conv_state: &Tensor<CpuRuntime>,
+    ) -> Result<Tensor<CpuRuntime>> {
+        causal_conv1d_silu_step_inplace_impl(self, qkv, conv_weight, conv_state)
+    }
+
+    fn gdn_step_from_conv_inplace(
+        &self,
+        qkv: &Tensor<CpuRuntime>,
+        alpha_raw: &Tensor<CpuRuntime>,
+        beta_raw: &Tensor<CpuRuntime>,
+        dt_bias: &Tensor<CpuRuntime>,
+        ssm_a: &Tensor<CpuRuntime>,
+        state: &Tensor<CpuRuntime>,
+        h_k: usize,
+        key_dim: usize,
+        value_dim: usize,
+        eps: f32,
+    ) -> Result<Tensor<CpuRuntime>> {
+        gdn_step_from_conv_inplace_impl(
             self, qkv, alpha_raw, beta_raw, dt_bias, ssm_a, state, h_k, key_dim, value_dim, eps,
         )
     }

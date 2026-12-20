@@ -158,6 +158,123 @@ extern "C" __global__ __launch_bounds__(128, 1) void quant_gemv_q5_k_q8_1_mwr(
 }
 
 // ============================================================================
+// Q5_K GEMV with dp4a MWR, 2 output columns per block (M = 1)
+//
+// Grid: (ceil(N / 2), M, 1) — two output columns per block
+// Block: (128, 1, 1) — 4 warps cooperating on K
+//
+// Loads Q8_1 activation once per (b, lane_id) and reuses it across both
+// output columns. Replaces the 4-byte qh loop with a single 32-bit load:
+// qh sits at offset 16 inside the 176-byte Q5_K block and pos = (lane_id % 8) * 4,
+// so qh + pos is always 4-byte aligned.
+// ============================================================================
+
+extern "C" __global__ __launch_bounds__(128, 1) void quant_gemv_q5_k_q8_1_mwr_r2(
+    const unsigned char* __restrict__ q8_act,
+    const unsigned char* __restrict__ weight,
+    float* __restrict__ output,
+    unsigned int M, unsigned int K, unsigned int N
+) {
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    const unsigned int col0 = blockIdx.x * 2;
+    if (col0 >= N) return;
+    const unsigned int col1 = col0 + 1;
+    const bool has1 = (col1 < N);
+    const unsigned int m = blockIdx.y;
+
+    const int q5k_bpr = K / Q5K_BLOCK_SIZE;
+    const int q8_bpr = K / 32;
+    const unsigned long long row_bytes = (unsigned long long)q5k_bpr * Q5K_BLOCK_BYTES;
+
+    const unsigned char* w_row0 = weight + (unsigned long long)col0 * row_bytes;
+    const unsigned char* w_row1 = has1 ? (w_row0 + row_bytes) : w_row0;
+    const unsigned char* q8_row = q8_act + (unsigned long long)m * q8_bpr * 36;
+
+    const int chunk = lane_id / 8;
+    const int pos = (lane_id % 8) * 4;
+    const int j_lo = chunk * 2;
+    const int j_hi = chunk * 2 + 1;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (int b = warp_id; b < q5k_bpr; b += NWARPS_K) {
+        const int q8_idx_lo = b * 8 + j_lo;
+        const int q8_idx_hi = b * 8 + j_hi;
+        const float d8_lo = __half2float(*(const __half*)(q8_row + q8_idx_lo * 36));
+        const float d8_hi = __half2float(*(const __half*)(q8_row + q8_idx_hi * 36));
+        const int u_lo = *(const int*)(q8_row + q8_idx_lo * 36 + 4 + pos);
+        const int u_hi = *(const int*)(q8_row + q8_idx_hi * 36 + 4 + pos);
+        const int sumi_lo = dp4a(0x01010101, u_lo, 0);
+        const int sumi_hi = dp4a(0x01010101, u_hi, 0);
+
+        // Column 0
+        {
+            const unsigned char* q5k = w_row0 + b * Q5K_BLOCK_BYTES;
+            const float d5 = __half2float(*(const __half*)q5k);
+            const float dmin5 = __half2float(*(const __half*)(q5k + 2));
+            unsigned char scale_lo, scale_hi, min_lo, min_hi;
+            unpack_scales_mwr(q5k + 4, j_lo, &scale_lo, &scale_hi, &min_lo, &min_hi);
+
+            const unsigned int qh4 = *(const unsigned int*)(q5k + 16 + pos);
+            const int v = *(const int*)(q5k + 48 + lane_id * 4);
+            const int v_lo = (v & 0x0F0F0F0F) | (int)(((qh4 >> j_lo) & 0x01010101u) << 4);
+            const int v_hi = ((v >> 4) & 0x0F0F0F0F) | (int)(((qh4 >> j_hi) & 0x01010101u) << 4);
+
+            const int dot_lo = dp4a(v_lo, u_lo, 0);
+            const int dot_hi = dp4a(v_hi, u_hi, 0);
+
+            acc0 += d5 * d8_lo * (float)(dot_lo * (int)scale_lo)
+                  + d5 * d8_hi * (float)(dot_hi * (int)scale_hi)
+                  - dmin5 * d8_lo * (float)(sumi_lo * (int)min_lo)
+                  - dmin5 * d8_hi * (float)(sumi_hi * (int)min_hi);
+        }
+
+        // Column 1 (clamped to col0 when !has1)
+        {
+            const unsigned char* q5k = w_row1 + b * Q5K_BLOCK_BYTES;
+            const float d5 = __half2float(*(const __half*)q5k);
+            const float dmin5 = __half2float(*(const __half*)(q5k + 2));
+            unsigned char scale_lo, scale_hi, min_lo, min_hi;
+            unpack_scales_mwr(q5k + 4, j_lo, &scale_lo, &scale_hi, &min_lo, &min_hi);
+
+            const unsigned int qh4 = *(const unsigned int*)(q5k + 16 + pos);
+            const int v = *(const int*)(q5k + 48 + lane_id * 4);
+            const int v_lo = (v & 0x0F0F0F0F) | (int)(((qh4 >> j_lo) & 0x01010101u) << 4);
+            const int v_hi = ((v >> 4) & 0x0F0F0F0F) | (int)(((qh4 >> j_hi) & 0x01010101u) << 4);
+
+            const int dot_lo = dp4a(v_lo, u_lo, 0);
+            const int dot_hi = dp4a(v_hi, u_hi, 0);
+
+            acc1 += d5 * d8_lo * (float)(dot_lo * (int)scale_lo)
+                  + d5 * d8_hi * (float)(dot_hi * (int)scale_hi)
+                  - dmin5 * d8_lo * (float)(sumi_lo * (int)min_lo)
+                  - dmin5 * d8_hi * (float)(sumi_hi * (int)min_hi);
+        }
+    }
+
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+
+    __shared__ float smem[2][NWARPS_K];
+    if (lane_id == 0) {
+        smem[0][warp_id] = acc0;
+        smem[1][warp_id] = acc1;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        output[(unsigned long long)m * N + col0] =
+            smem[0][0] + smem[0][1] + smem[0][2] + smem[0][3];
+        if (has1) {
+            output[(unsigned long long)m * N + col1] =
+                smem[1][0] + smem[1][1] + smem[1][2] + smem[1][3];
+        }
+    }
+}
+
+// ============================================================================
 // Token-batched Q5_K GEMV with dp4a (Q5_K weight × Q8_1 activation)
 //
 // `quant_gemv_q5_k_q8_1_mwr` above launches grid (N, M, 1), so the whole

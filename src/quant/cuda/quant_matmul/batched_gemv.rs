@@ -99,8 +99,18 @@ pub(super) fn quant_matmul_batch_impl(
         // Pre-load modules for all formats that might appear
         let module_main =
             kernels::get_or_load_module(client.context(), device_index, QUANT_GEMV_MODULE)?;
-        let func_q4k = kernels::get_kernel_function(&module_main, "quant_gemv_q4_k_q8_1_mwr")?;
-        let func_q6k = kernels::get_kernel_function(&module_main, "quant_gemv_q6_k_q8_1_mwr")?;
+        let q4k_kernel = if m == 1 {
+            "quant_gemv_q4_k_q8_1_mwr_r2"
+        } else {
+            "quant_gemv_q4_k_q8_1_mwr"
+        };
+        let q6k_kernel = if m == 1 {
+            "quant_gemv_q6_k_q8_1_mwr_r2"
+        } else {
+            "quant_gemv_q6_k_q8_1_mwr"
+        };
+        let func_q4k = kernels::get_kernel_function(&module_main, q4k_kernel)?;
+        let func_q6k = kernels::get_kernel_function(&module_main, q6k_kernel)?;
         let q8_0_kernel = if m == 1 {
             "quant_gemv_q8_0_q8_1_mwr_r4"
         } else {
@@ -114,11 +124,14 @@ pub(super) fn quant_matmul_batch_impl(
         let has_q2k = weights.iter().any(|w| w.format() == QuantFormat::Q2K);
 
         let func_q5k = if has_q5k {
-            let m = kernels::get_or_load_module(client.context(), device_index, GEMV_Q5_K_MODULE)?;
-            Some(kernels::get_kernel_function(
-                &m,
-                "quant_gemv_q5_k_q8_1_mwr",
-            )?)
+            let mod_q5k =
+                kernels::get_or_load_module(client.context(), device_index, GEMV_Q5_K_MODULE)?;
+            let q5k_kernel = if m == 1 {
+                "quant_gemv_q5_k_q8_1_mwr_r2"
+            } else {
+                "quant_gemv_q5_k_q8_1_mwr"
+            };
+            Some(kernels::get_kernel_function(&mod_q5k, q5k_kernel)?)
         } else {
             None
         };
@@ -177,9 +190,15 @@ pub(super) fn quant_matmul_batch_impl(
             let output_ptr = output.ptr();
             let weight_ptr = w.storage().ptr();
 
-            // MWR: 128 threads (4 warps); Q8_0 at M = 1 uses `_r4` (4 output columns per block).
-            let rows_per_block: u32 = if m == 1 && w.format() == QuantFormat::Q8_0 {
-                4
+            // MWR: 128 threads (4 warps); at M = 1, Q8_0 uses `_r4` (4 output
+            // columns per block) and Q4_K/Q5_K/Q6_K use `_r2` (2 output columns
+            // per block).
+            let rows_per_block: u32 = if m == 1 {
+                match w.format() {
+                    QuantFormat::Q8_0 => 4,
+                    QuantFormat::Q4K | QuantFormat::Q5K | QuantFormat::Q6K => 2,
+                    _ => 1,
+                }
             } else {
                 1
             };

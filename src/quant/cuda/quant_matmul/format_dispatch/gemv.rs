@@ -195,15 +195,15 @@ pub(in crate::quant::cuda::quant_matmul) fn dispatch_gemv(
         let kernel_name = match (format, tokens_per_block) {
             (QuantFormat::Q3K, _) => "quant_gemv_q3_k_q8_1_mwr",
             (QuantFormat::Q2K, _) => "quant_gemv_q2_k_q8_1_mwr",
-            (QuantFormat::Q4K, 1) => "quant_gemv_q4_k_q8_1_mwr",
-            (QuantFormat::Q6K, 1) => "quant_gemv_q6_k_q8_1_mwr",
+            (QuantFormat::Q4K, 1) => "quant_gemv_q4_k_q8_1_mwr_r2",
+            (QuantFormat::Q6K, 1) => "quant_gemv_q6_k_q8_1_mwr_r2",
             // Four columns per block: each activation word is loaded once for
             // all four. Measured with `mmq_kernel_compare --format q8_0 --m 1
             // --gemv` at n = k = 5120, k = 17408, and n = k = 2048: the
             // four-column layout wins at every shape tried, so it is the
             // default `_r4` kernel.
             (QuantFormat::Q8_0, 1) => "quant_gemv_q8_0_q8_1_mwr_r4",
-            (QuantFormat::Q5K, 1) => "quant_gemv_q5_k_q8_1_mwr",
+            (QuantFormat::Q5K, 1) => "quant_gemv_q5_k_q8_1_mwr_r2",
             (QuantFormat::PQ2_0, 1) => lowbit_mwr_kernel(
                 "quant_gemv_pq2_0_q8_1_mwr",
                 "quant_gemv_pq2_0_q8_1_mwr_r4",
@@ -286,13 +286,14 @@ pub(in crate::quant::cuda::quant_matmul) fn dispatch_gemv(
         // halves the activation traffic per unit of output, so their grid's x
         // extent is `ceil(N / 2)`. Mirrors `mwr_rows_ntok` in gemv/common.cuh;
         // the two must agree or the grid and the kernel disagree on which
-        // output columns a block owns. Q8_0 at `tokens_per_block == 1` is the
-        // `_r4` single-token kernel, four columns per block. The three
-        // lowbit formats at `tokens_per_block == 1` cover `LOWBIT_GEMV_ROWS`, the ROWS
-        // the kernel picked above was compiled with.
+        // output columns a block owns. At `tokens_per_block == 1`, Q8_0 uses
+        // the `_r4` single-token kernel (four columns per block), Q4K/Q5K/Q6K
+        // use `_r2` (two columns per block), and the three lowbit formats cover
+        // `LOWBIT_GEMV_ROWS`, the ROWS the kernel picked above was compiled with.
         let rows_per_block: u32 = match format {
             QuantFormat::Q8_0 if tokens_per_block >= 2 => 2,
             QuantFormat::Q8_0 => 4,
+            QuantFormat::Q4K | QuantFormat::Q5K | QuantFormat::Q6K if tokens_per_block == 1 => 2,
             QuantFormat::PQ2_0 | QuantFormat::Q2_0 | QuantFormat::Q1_0 if tokens_per_block == 1 => {
                 LOWBIT_GEMV_ROWS
             }

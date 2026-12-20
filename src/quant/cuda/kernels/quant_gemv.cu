@@ -342,6 +342,110 @@ extern "C" __global__ __launch_bounds__(128, 1) void quant_gemv_q4_k_q8_1_mwr(
 }
 
 // ============================================================================
+// Q4_K GEMV with multi-warp K-reduction, 2 output columns per block (M = 1)
+//
+// Grid: (ceil(N / 2), M, 1) — two output columns per block
+// Block: (128, 1, 1) — 4 warps cooperating on K
+//
+// Loads Q8_1 activation once per (b, lane_id) and reuses it across both
+// output columns. Ragged tail clamps w_row1 = w_row0 when col1 >= N so the
+// inner loop stays branchless; only the final output store is guarded.
+// ============================================================================
+
+extern "C" __global__ __launch_bounds__(128, 1) void quant_gemv_q4_k_q8_1_mwr_r2(
+    const unsigned char* __restrict__ q8_act,
+    const unsigned char* __restrict__ weight,
+    float* __restrict__ output,
+    unsigned int M, unsigned int K, unsigned int N
+) {
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    const unsigned int col0 = blockIdx.x * 2;
+    if (col0 >= N) return;
+    const unsigned int col1 = col0 + 1;
+    const bool has1 = (col1 < N);
+    const unsigned int m = blockIdx.y;
+
+    const int q4k_bpr = K / 256;
+    const int q8_bpr = K / 32;
+    const unsigned long long row_bytes = (unsigned long long)q4k_bpr * 144;
+
+    const unsigned char* w_row0 = weight + (unsigned long long)col0 * row_bytes;
+    const unsigned char* w_row1 = has1 ? (w_row0 + row_bytes) : w_row0;
+    const unsigned char* q8_row = q8_act + (unsigned long long)m * q8_bpr * 36;
+
+    const int chunk = lane_id / 8;
+    const int pos = (lane_id % 8) * 4;
+    const int j_lo = chunk * 2;
+    const int j_hi = chunk * 2 + 1;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (int b = warp_id; b < q4k_bpr; b += NWARPS_K) {
+        const int q8_idx_lo = b * 8 + j_lo;
+        const int q8_idx_hi = b * 8 + j_hi;
+        const float d8_lo = __half2float(*(const __half*)(q8_row + q8_idx_lo * 36));
+        const float d8_hi = __half2float(*(const __half*)(q8_row + q8_idx_hi * 36));
+        const int u_lo = *(const int*)(q8_row + q8_idx_lo * 36 + 4 + pos);
+        const int u_hi = *(const int*)(q8_row + q8_idx_hi * 36 + 4 + pos);
+        const int sumi_lo = dp4a(0x01010101, u_lo, 0);
+        const int sumi_hi = dp4a(0x01010101, u_hi, 0);
+
+        // Column 0
+        {
+            const unsigned char* q4k = w_row0 + b * 144;
+            const float d4 = __half2float(*(const __half*)q4k);
+            const float dmin4 = __half2float(*(const __half*)(q4k + 2));
+            unsigned char scale_lo, scale_hi, min_lo, min_hi;
+            unpack_scales_mwr(q4k + 4, j_lo, &scale_lo, &scale_hi, &min_lo, &min_hi);
+            const int v = *(const int*)(q4k + 16 + lane_id * 4);
+            const int dot_lo = dp4a(v & 0x0F0F0F0F, u_lo, 0);
+            const int dot_hi = dp4a((v >> 4) & 0x0F0F0F0F, u_hi, 0);
+            acc0 += d4 * d8_lo * (float)(dot_lo * (int)scale_lo)
+                  + d4 * d8_hi * (float)(dot_hi * (int)scale_hi)
+                  - dmin4 * d8_lo * (float)(sumi_lo * (int)min_lo)
+                  - dmin4 * d8_hi * (float)(sumi_hi * (int)min_hi);
+        }
+
+        // Column 1 (clamped to col0 when !has1)
+        {
+            const unsigned char* q4k = w_row1 + b * 144;
+            const float d4 = __half2float(*(const __half*)q4k);
+            const float dmin4 = __half2float(*(const __half*)(q4k + 2));
+            unsigned char scale_lo, scale_hi, min_lo, min_hi;
+            unpack_scales_mwr(q4k + 4, j_lo, &scale_lo, &scale_hi, &min_lo, &min_hi);
+            const int v = *(const int*)(q4k + 16 + lane_id * 4);
+            const int dot_lo = dp4a(v & 0x0F0F0F0F, u_lo, 0);
+            const int dot_hi = dp4a((v >> 4) & 0x0F0F0F0F, u_hi, 0);
+            acc1 += d4 * d8_lo * (float)(dot_lo * (int)scale_lo)
+                  + d4 * d8_hi * (float)(dot_hi * (int)scale_hi)
+                  - dmin4 * d8_lo * (float)(sumi_lo * (int)min_lo)
+                  - dmin4 * d8_hi * (float)(sumi_hi * (int)min_hi);
+        }
+    }
+
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+
+    __shared__ float smem[2][NWARPS_K];
+    if (lane_id == 0) {
+        smem[0][warp_id] = acc0;
+        smem[1][warp_id] = acc1;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        output[(unsigned long long)m * N + col0] =
+            smem[0][0] + smem[0][1] + smem[0][2] + smem[0][3];
+        if (has1) {
+            output[(unsigned long long)m * N + col1] =
+                smem[1][0] + smem[1][1] + smem[1][2] + smem[1][3];
+        }
+    }
+}
+
+// ============================================================================
 // Token-batched Q4_K GEMV with dp4a (Q4_K weight × Q8_1 activation)
 //
 // `quant_gemv_q4_k_q8_1_mwr` above launches grid (N, M, 1): one block per
@@ -800,6 +904,140 @@ extern "C" __global__ __launch_bounds__(128, 1) void quant_gemv_q6_k_q8_1_mwr(
         sum += __shfl_down_sync(0xFFFFFFFF, sum, offset);
 
     if (lane_id == 0) output[m * N + col] = sum;
+}
+
+// ============================================================================
+// Q6_K GEMV with multi-warp K-reduction, 2 output columns per block (M = 1)
+//
+// Grid: (ceil(N / 2), M, 1) — two output columns per block
+// Block: (128, 1, 1) — 4 warps cooperating on K
+//
+// Loads Q8_1 activation once per (b, half, lane_id) and reuses it across both
+// output columns. Hoists the d6 multiply out of the 2-half loop so each
+// super-block multiplies by d6 once per column.
+// ============================================================================
+
+extern "C" __global__ __launch_bounds__(128, 1) void quant_gemv_q6_k_q8_1_mwr_r2(
+    const unsigned char* __restrict__ q8_act,
+    const unsigned char* __restrict__ weight,
+    float* __restrict__ output,
+    unsigned int M, unsigned int K, unsigned int N
+) {
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    const unsigned int col0 = blockIdx.x * 2;
+    if (col0 >= N) return;
+    const unsigned int col1 = col0 + 1;
+    const bool has1 = (col1 < N);
+    const unsigned int m = blockIdx.y;
+
+    const int q6k_bpr = K / 256;
+    const int q8_bpr = K / 32;
+    const unsigned long long row_bytes = (unsigned long long)q6k_bpr * 210;
+
+    const unsigned char* w_row0 = weight + (unsigned long long)col0 * row_bytes;
+    const unsigned char* w_row1 = has1 ? (w_row0 + row_bytes) : w_row0;
+    const unsigned char* q8_row = q8_act + (unsigned long long)m * q8_bpr * 36;
+
+    const int block_in_pass = lane_id / 8;
+    const int pos = (lane_id % 8) * 4;
+    const int is = pos >= 16 ? 1 : 0;
+
+    const int use_hi = block_in_pass & 1;
+    const int ql_shift = (block_in_pass & 2) ? 4 : 0;
+    const int qh_shift = block_in_pass * 2;
+    const unsigned int qh_mask = 0x03030303u << qh_shift;
+    const int qh_left = 4 - qh_shift;
+    const int sc_offset = block_in_pass * 2 + is;
+    const int ql_lane_off = (use_hi ? 32 : 0) + pos;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (int b = warp_id; b < q6k_bpr; b += NWARPS_K) {
+        const unsigned char* blk0 = w_row0 + b * 210;
+        const unsigned char* blk1 = w_row1 + b * 210;
+
+        const unsigned char* ql0 = blk0;
+        const unsigned char* qh0 = blk0 + 128;
+        const signed char* sc0 = (const signed char*)(blk0 + 192);
+        __half d6_0_h;
+        memcpy(&d6_0_h, blk0 + 208, 2);
+        const float d6_0 = __half2float(d6_0_h);
+
+        const unsigned char* ql1 = blk1;
+        const unsigned char* qh1 = blk1 + 128;
+        const signed char* sc1 = (const signed char*)(blk1 + 192);
+        __half d6_1_h;
+        memcpy(&d6_1_h, blk1 + 208, 2);
+        const float d6_1 = __half2float(d6_1_h);
+
+        float half_sum0 = 0.0f;
+        float half_sum1 = 0.0f;
+
+        #pragma unroll
+        for (int half = 0; half < 2; half++) {
+            const int ql_base = half * 64;
+            const int qh_base = half * 32;
+            const int sc_base = half * 8;
+            const int q8_idx = b * 8 + half * 4 + block_in_pass;
+
+            const float d8 = __half2float(*(const __half*)(q8_row + q8_idx * 36));
+            const int u = *(const int*)(q8_row + q8_idx * 36 + 4 + pos);
+
+            // Column 0
+            {
+                const int ql4 = load_int_ua(ql0 + ql_base + ql_lane_off);
+                const int qh4 = load_int_ua(qh0 + qh_base + pos);
+                const int ql_nibble = (ql4 >> ql_shift) & 0x0F0F0F0F;
+                const unsigned int qh_bits = (unsigned int)qh4 & qh_mask;
+                const int qh_positioned = (int)((qh_left >= 0)
+                    ? (qh_bits << qh_left)
+                    : (qh_bits >> (-qh_left)));
+                const int q6_signed = __vsubss4(ql_nibble | qh_positioned, 0x20202020);
+                const int scale = (int)sc0[sc_base + sc_offset];
+                const int dot = dp4a(q6_signed, u, 0);
+                half_sum0 += d8 * (float)(dot * scale);
+            }
+
+            // Column 1 (clamped to col0 when !has1)
+            {
+                const int ql4 = load_int_ua(ql1 + ql_base + ql_lane_off);
+                const int qh4 = load_int_ua(qh1 + qh_base + pos);
+                const int ql_nibble = (ql4 >> ql_shift) & 0x0F0F0F0F;
+                const unsigned int qh_bits = (unsigned int)qh4 & qh_mask;
+                const int qh_positioned = (int)((qh_left >= 0)
+                    ? (qh_bits << qh_left)
+                    : (qh_bits >> (-qh_left)));
+                const int q6_signed = __vsubss4(ql_nibble | qh_positioned, 0x20202020);
+                const int scale = (int)sc1[sc_base + sc_offset];
+                const int dot = dp4a(q6_signed, u, 0);
+                half_sum1 += d8 * (float)(dot * scale);
+            }
+        }
+
+        acc0 += d6_0 * half_sum0;
+        acc1 += d6_1 * half_sum1;
+    }
+
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+
+    __shared__ float smem[2][NWARPS_K];
+    if (lane_id == 0) {
+        smem[0][warp_id] = acc0;
+        smem[1][warp_id] = acc1;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        output[(unsigned long long)m * N + col0] =
+            smem[0][0] + smem[0][1] + smem[0][2] + smem[0][3];
+        if (has1) {
+            output[(unsigned long long)m * N + col1] =
+                smem[1][0] + smem[1][1] + smem[1][2] + smem[1][3];
+        }
+    }
 }
 
 // ============================================================================

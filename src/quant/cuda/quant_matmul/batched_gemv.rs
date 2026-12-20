@@ -21,7 +21,7 @@ use super::super::kernels::{
     self, GEMV_Q2_K_MODULE, GEMV_Q3_K_MODULE, GEMV_Q5_K_MODULE, QUANT_GEMV_MODULE,
 };
 use super::format_dispatch::{feat_major_format, gemv_max_m};
-use super::helpers::{BLOCK_CONTRACT, prefer_q4k_mwr_gemv1_batch, quantize_activation_q8_1};
+use super::helpers::{BLOCK_CONTRACT, prefer_mwr_gemv1_batch, quantize_activation_q8_1};
 use super::mmq_feat_major;
 
 /// Batched quantized matmul: the feature-major MMQ kernels over one shared
@@ -71,10 +71,11 @@ pub(super) fn quant_matmul_batch_impl(
         )
     });
     let device_index = activation.device().id();
-    // Skip MMQ for M = 1 Q4_K decode to avoid split-K fixup and 19 KB
-    // shared-memory staging; the dp4a loop below shares one Q8_1 activation
-    // quant across all weights and runs `quant_gemv_q4_k_q8_1_mwr` directly.
-    if !prefer_q4k_mwr_gemv1_batch(m, weights, k)
+    // Skip MMQ for M = 1 Q4_K/Q5_K/Q6_K/Q8_0 decode (including mixed-format
+    // batches) to avoid split-K fixup and shared-memory staging; the dp4a loop
+    // below shares one Q8_1 activation quant across all weights and runs the
+    // `*_mwr` kernels directly.
+    if !prefer_mwr_gemv1_batch(m, weights, k)
         && let Some(outputs) = mmq_batch(client, activation, &act_contig, weights, m, k)?
     {
         return Ok(outputs);
@@ -100,7 +101,12 @@ pub(super) fn quant_matmul_batch_impl(
             kernels::get_or_load_module(client.context(), device_index, QUANT_GEMV_MODULE)?;
         let func_q4k = kernels::get_kernel_function(&module_main, "quant_gemv_q4_k_q8_1_mwr")?;
         let func_q6k = kernels::get_kernel_function(&module_main, "quant_gemv_q6_k_q8_1_mwr")?;
-        let func_q8_0 = kernels::get_kernel_function(&module_main, "quant_gemv_q8_0_q8_1_mwr")?;
+        let q8_0_kernel = if m == 1 {
+            "quant_gemv_q8_0_q8_1_mwr_r4"
+        } else {
+            "quant_gemv_q8_0_q8_1_mwr"
+        };
+        let func_q8_0 = kernels::get_kernel_function(&module_main, q8_0_kernel)?;
 
         // Lazily load per-format modules only if needed
         let has_q5k = weights.iter().any(|w| w.format() == QuantFormat::Q5K);
@@ -171,9 +177,14 @@ pub(super) fn quant_matmul_batch_impl(
             let output_ptr = output.ptr();
             let weight_ptr = w.storage().ptr();
 
-            // MWR: one output column per block, 128 threads (4 warps)
+            // MWR: 128 threads (4 warps); Q8_0 at M = 1 uses `_r4` (4 output columns per block).
+            let rows_per_block: u32 = if m == 1 && w.format() == QuantFormat::Q8_0 {
+                4
+            } else {
+                1
+            };
             let cfg = LaunchConfig {
-                grid_dim: (n_u32, m_u32, 1),
+                grid_dim: (n_u32.div_ceil(rows_per_block), m_u32, 1),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };

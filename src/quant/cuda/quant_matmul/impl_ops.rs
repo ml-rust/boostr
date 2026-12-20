@@ -19,7 +19,7 @@ use super::batched_gemv::quant_matmul_batch_impl;
 use super::fallback::{quant_matmul_via_dequant, quant_swiglu_via_dequant};
 use super::format_dispatch::{dispatch_gemv, dispatch_matmul, feat_major_format, gemv_max_m};
 use super::helpers::{
-    BLOCK_CONTRACT, prefer_q4k_mwr_gemv1, quantize_activation_q8_1, validate_input_cuda,
+    BLOCK_CONTRACT, prefer_mwr_gemv1, quantize_activation_q8_1, validate_input_cuda,
 };
 use super::mmq_feat_major;
 use super::rotated::quant_matmul_batch_rotated_impl;
@@ -173,10 +173,10 @@ impl QuantMatmulOps<CudaRuntime> for CudaClient {
         // without one.
         let format = weight.format();
         let device_index = activation.device().id();
-        // M = 1 Q4_K decode skips MMQ to avoid its `gemv1` split-K fixup and
-        // 19 KB shared-memory staging, falling through to `dispatch_gemv`
-        // (`quant_gemv_q4_k_q8_1_mwr`).
-        if !prefer_q4k_mwr_gemv1(m, format, k)
+        // M = 1 Q4_K/Q5_K/Q6_K/Q8_0 decode skips MMQ to avoid its `gemv1`
+        // split-K fixup and shared-memory staging, falling through to
+        // `dispatch_gemv` (`*_mwr` kernels).
+        if !prefer_mwr_gemv1(m, format, k)
             && let Some(fm) = feat_major_format(format, k, device_index)
             && mmq_feat_major::dispatch(
                 fm,
@@ -271,11 +271,11 @@ impl QuantMatmulOps<CudaRuntime> for CudaClient {
         // `silu_mul` sums gate and up in one fixed order. The fused dp4a
         // kernel below re-reads both weights once per token and is kept only
         // for the formats and devices without that kernel.
-        // M = 1 Q4_K decode skips the batched MMQ + `silu_mul` path to avoid
-        // split-K fixup and 19 KB shared-memory staging, hitting
-        // `fused_swiglu_q4k_q8_1_mwr` directly (1 Q8_1 quant, 1 launch, no
-        // intermediate gate/up tensors).
-        if !(prefer_q4k_mwr_gemv1(m, gate_format, k) && up_format == QuantFormat::Q4K)
+        // M = 1 Q4_K/Q5_K/Q6_K/Q8_0 decode skips the batched MMQ + `silu_mul`
+        // path to avoid split-K fixup and shared-memory staging, hitting
+        // `fused_swiglu_*_q8_1_mwr` directly (1 Q8_1 quant, 1 launch, no
+        // intermediate gate/up tensors). `gate_format == up_format` is checked above.
+        if !prefer_mwr_gemv1(m, gate_format, k)
             && feat_major_format(gate_format, k, device_index).is_some()
         {
             let mut outputs = self.quant_matmul_batch(activation, &[gate_weight, up_weight])?;

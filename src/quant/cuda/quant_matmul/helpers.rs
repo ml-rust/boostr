@@ -20,23 +20,38 @@ use super::super::kernels::{self, QUANT_ACT_MODULE};
 pub(super) const BLOCK_CONTRACT: KernelContract =
     KernelContract::ggml_reference("cuda ggml block matmul");
 
-/// Route `M = 1` Q4_K decode directly to the `mwr` GEMV kernel (and fused
-/// SwiGLU) when `k` is a multiple of 256. Avoids MMQ `gemv1` split-K fixup
-/// launches and 19 KB shared-memory staging during decode.
+/// Route `M = 1` Q4_K, Q5_K, Q6_K, and Q8_0 decode directly to the `mwr` GEMV
+/// kernel (and fused SwiGLU) when `k` aligns to the format's block size
+/// (256 for K-quants, 32 for Q8_0). Avoids MMQ `gemv1` split-K fixup launches
+/// and shared-memory staging during decode.
 #[inline]
-pub(super) fn prefer_q4k_mwr_gemv1(m: usize, format: QuantFormat, k: usize) -> bool {
-    m == 1 && format == QuantFormat::Q4K && k.is_multiple_of(256)
+pub(super) fn prefer_mwr_gemv1(m: usize, format: QuantFormat, k: usize) -> bool {
+    m == 1
+        && match format {
+            QuantFormat::Q4K | QuantFormat::Q5K | QuantFormat::Q6K => k.is_multiple_of(256),
+            QuantFormat::Q8_0 => k.is_multiple_of(32),
+            _ => false,
+        }
 }
 
-/// Batch equivalent of [`prefer_q4k_mwr_gemv1`]: true when `m == 1`, `k` is a
-/// multiple of 256, and every weight in `weights` is `Q4_K`.
+/// Batch equivalent of [`prefer_mwr_gemv1`]: true when `m == 1`, `weights` is
+/// non-empty, and every weight passes [`prefer_mwr_gemv1`].
 #[inline]
-pub(super) fn prefer_q4k_mwr_gemv1_batch(
+pub(super) fn prefer_mwr_gemv1_batch(
     m: usize,
     weights: &[&QuantTensor<CudaRuntime>],
     k: usize,
 ) -> bool {
-    m == 1 && k.is_multiple_of(256) && weights.iter().all(|w| w.format() == QuantFormat::Q4K)
+    prefer_mwr_gemv1_formats(m, weights.iter().map(|w| w.format()), k)
+}
+
+#[inline]
+fn prefer_mwr_gemv1_formats(
+    m: usize,
+    mut formats: impl ExactSizeIterator<Item = QuantFormat>,
+    k: usize,
+) -> bool {
+    m == 1 && formats.len() > 0 && formats.all(|f| prefer_mwr_gemv1(m, f, k))
 }
 
 /// Validate input is F32 and extract (M, K).
@@ -176,4 +191,66 @@ pub fn quantize_activation_q8_1_mmq(
     }
 
     Ok((buf, ntok_u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{prefer_mwr_gemv1, prefer_mwr_gemv1_formats};
+    use crate::quant::QuantFormat;
+
+    #[test]
+    fn prefer_mwr_gemv1_eligible_formats() {
+        for fmt in [QuantFormat::Q4K, QuantFormat::Q5K, QuantFormat::Q6K] {
+            assert!(prefer_mwr_gemv1(1, fmt, 256));
+            assert!(prefer_mwr_gemv1(1, fmt, 4096));
+            assert!(!prefer_mwr_gemv1(1, fmt, 32));
+            assert!(!prefer_mwr_gemv1(1, fmt, 288));
+            assert!(!prefer_mwr_gemv1(2, fmt, 256));
+        }
+
+        assert!(prefer_mwr_gemv1(1, QuantFormat::Q8_0, 32));
+        assert!(prefer_mwr_gemv1(1, QuantFormat::Q8_0, 256));
+        assert!(!prefer_mwr_gemv1(1, QuantFormat::Q8_0, 16));
+        assert!(!prefer_mwr_gemv1(2, QuantFormat::Q8_0, 32));
+    }
+
+    #[test]
+    fn prefer_mwr_gemv1_rejects_unsupported_formats() {
+        for fmt in [
+            QuantFormat::Q4_0,
+            QuantFormat::Q5_0,
+            QuantFormat::Q2K,
+            QuantFormat::Q3K,
+            QuantFormat::IQ4XS,
+            QuantFormat::PTQ1_0,
+        ] {
+            assert!(!prefer_mwr_gemv1(1, fmt, 256));
+        }
+    }
+
+    #[test]
+    fn prefer_mwr_gemv1_batch_mixed_and_edge_cases() {
+        let empty: [QuantFormat; 0] = [];
+        assert!(!prefer_mwr_gemv1_formats(1, empty.iter().copied(), 256));
+
+        let mixed = [
+            QuantFormat::Q4K,
+            QuantFormat::Q5K,
+            QuantFormat::Q6K,
+            QuantFormat::Q8_0,
+        ];
+        assert!(prefer_mwr_gemv1_formats(1, mixed.iter().copied(), 256));
+        assert!(!prefer_mwr_gemv1_formats(1, mixed.iter().copied(), 32));
+        assert!(!prefer_mwr_gemv1_formats(2, mixed.iter().copied(), 256));
+
+        let q8_only = [QuantFormat::Q8_0, QuantFormat::Q8_0];
+        assert!(prefer_mwr_gemv1_formats(1, q8_only.iter().copied(), 32));
+
+        let with_unsupported = [QuantFormat::Q4K, QuantFormat::Q4_0];
+        assert!(!prefer_mwr_gemv1_formats(
+            1,
+            with_unsupported.iter().copied(),
+            256
+        ));
+    }
 }

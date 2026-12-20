@@ -43,21 +43,29 @@ use numr::tensor::Tensor;
 /// Rotary base of the 2D position encoding.
 pub const ROPE_THETA: f32 = 10000.0;
 
-/// Post-shuffle patch merger attached to a DeepStack ViT block tap.
+/// Patch merger attached to a DeepStack ViT block tap.
 ///
-/// Runs `LayerNorm(merged_dim) -> Linear(merged_dim -> merged_dim) -> GELU -> Linear(merged_dim -> projection_dim)`.
+/// Supports post-shuffle norm (`use_postshuffle_norm = true`, `LayerNorm(merged_dim)`
+/// after merging 2x2 patches) and pre-shuffle norm (`use_postshuffle_norm = false`,
+/// `LayerNorm(hidden_size)` before merging 2x2 patches).
 pub struct DeepStackMerger<R: Runtime> {
     norm: LayerNorm<R>,
     fc1: MaybeQuantLinear<R>,
     fc2: MaybeQuantLinear<R>,
+    use_postshuffle_norm: bool,
 }
 
 impl<R: Runtime<DType = DType>> DeepStackMerger<R> {
-    /// Load merger `index` from `v.deepstack.{index}.*` (GGUF) or
-    /// `visual.deepstack_merger_list.{index}.*` (HuggingFace SafeTensors).
+    /// Load merger `index` for ViT block `layer_idx`.
+    ///
+    /// Probes `v.deepstack.{layer_idx}.*` first, then
+    /// `visual.deepstack_merger_list.{index}.*`, then `v.deepstack.{index}.*`.
+    /// Selects post-shuffle or pre-shuffle normalization from `norm.weight.shape()[0]`.
     pub(super) fn from_varbuilder(
         vb: &mut VarBuilder<R>,
         index: usize,
+        layer_idx: usize,
+        hidden: usize,
         merged: usize,
         projection_dim: usize,
         eps: f32,
@@ -65,30 +73,43 @@ impl<R: Runtime<DType = DType>> DeepStackMerger<R> {
     where
         R::Client: DequantOps<R>,
     {
-        let (norm_p, fc1_p, fc2_p) = if vb.contains(&format!("v.deepstack.{index}.norm.weight")) {
+        let (norm_p, fc1_p, fc2_p) = if vb.contains(&format!("v.deepstack.{layer_idx}.norm.weight"))
+        {
             (
-                format!("v.deepstack.{index}.norm"),
-                format!("v.deepstack.{index}.fc1"),
-                format!("v.deepstack.{index}.fc2"),
+                format!("v.deepstack.{layer_idx}.norm"),
+                format!("v.deepstack.{layer_idx}.fc1"),
+                format!("v.deepstack.{layer_idx}.fc2"),
             )
-        } else {
+        } else if vb.contains(&format!("visual.deepstack_merger_list.{index}.norm.weight")) {
             (
                 format!("visual.deepstack_merger_list.{index}.norm"),
                 format!("visual.deepstack_merger_list.{index}.linear_fc1"),
                 format!("visual.deepstack_merger_list.{index}.linear_fc2"),
             )
+        } else {
+            (
+                format!("v.deepstack.{index}.norm"),
+                format!("v.deepstack.{index}.fc1"),
+                format!("v.deepstack.{index}.fc2"),
+            )
         };
         let w = vb.take_tensor_dequant(&format!("{norm_p}.weight"), DType::F32)?;
         let b = vb.take_tensor_dequant(&format!("{norm_p}.bias"), DType::F32)?;
-        if w.shape() != [merged].as_slice() || b.shape() != [merged].as_slice() {
+        let use_postshuffle_norm = if w.shape() == [merged].as_slice()
+            && b.shape() == [merged].as_slice()
+        {
+            true
+        } else if w.shape() == [hidden].as_slice() && b.shape() == [hidden].as_slice() {
+            false
+        } else {
             return Err(Error::ModelError {
                 reason: format!(
-                    "qwen3vl vision: {norm_p} has shape {:?}/{:?}, want [{merged}]",
+                    "qwen3vl vision: {norm_p} has shape {:?}/{:?}, want [{merged}] or [{hidden}]",
                     w.shape(),
                     b.shape()
                 ),
             });
-        }
+        };
         let norm = LayerNorm::new(w, b, eps, false);
         let fc1 = vb.take_maybe_quant_linear(
             &format!("{fc1_p}.weight"),
@@ -111,7 +132,12 @@ impl<R: Runtime<DType = DType>> DeepStackMerger<R> {
                 });
             }
         }
-        Ok(Self { norm, fc1, fc2 })
+        Ok(Self {
+            norm,
+            fc1,
+            fc2,
+            use_postshuffle_norm,
+        })
     }
 
     /// Merge `[n_patches, hidden]` into `[n_tokens, projection_dim]`.
@@ -136,8 +162,16 @@ impl<R: Runtime<DType = DType>> DeepStackMerger<R> {
             + ConditionalOps<R>
             + DequantOps<R>,
     {
-        let merged = h.reshape(&[n_tokens, merged_width])?;
-        let normed = self.norm.forward(client, &Var::new(merged, false))?;
+        let normed = if self.use_postshuffle_norm {
+            let merged = h.reshape(&[n_tokens, merged_width])?;
+            self.norm.forward(client, &Var::new(merged, false))?
+        } else {
+            let pre_normed = self.norm.forward(client, &Var::new(h.clone(), false))?;
+            Var::new(
+                pre_normed.tensor().reshape(&[n_tokens, merged_width])?,
+                false,
+            )
+        };
         let h1 = self.fc1.forward(client, &normed)?;
         let act = client.gelu_erf(h1.tensor())?;
         let h2 = self.fc2.forward(client, &Var::new(act, false))?;
@@ -159,7 +193,7 @@ pub struct Qwen3VlVision<R: Runtime> {
 impl<R: Runtime<DType = DType>> Qwen3VlVision<R> {
     /// Build from a map holding the mmproj tensors under their GGUF names
     /// (`v.patch_embd.*`, `v.position_embd.weight`, `v.blk.N.*`,
-    /// `v.post_ln.*`, `mm.0.*`, `mm.2.*`).
+    /// `v.post_ln.*`, `mm.0.*`, `mm.2.*`, and optional `v.deepstack.{layer_idx}.*`).
     pub fn from_varbuilder(vb: &mut VarBuilder<R>, cfg: &Qwen3VlVisionConfig) -> Result<Self>
     where
         R::Client: DequantOps<R>,
@@ -213,10 +247,12 @@ impl<R: Runtime<DType = DType>> Qwen3VlVision<R> {
             }
         }
         let mut deepstack_mergers = Vec::with_capacity(cfg.deepstack_visual_indexes.len());
-        for i in 0..cfg.deepstack_visual_indexes.len() {
+        for (i, &layer_idx) in cfg.deepstack_visual_indexes.iter().enumerate() {
             deepstack_mergers.push(DeepStackMerger::from_varbuilder(
                 vb,
                 i,
+                layer_idx,
+                hidden,
                 merged,
                 cfg.projection_dim,
                 cfg.layer_norm_eps,
@@ -406,10 +442,8 @@ mod tests {
     use crate::test_utils::cpu_setup;
     use numr::runtime::cpu::CpuRuntime;
 
-    #[test]
-    fn deepstack_visual_taps_return_expected_shapes() {
-        let (client, device) = cpu_setup();
-        let cfg = Qwen3VlVisionConfig {
+    fn small_vision_config(deepstack_visual_indexes: Vec<usize>) -> Qwen3VlVisionConfig {
+        Qwen3VlVisionConfig {
             image_size: 16,
             patch_size: 4,
             hidden_size: 8,
@@ -423,8 +457,14 @@ mod tests {
             image_std: [0.5; 3],
             image_min_tokens: 1,
             image_max_tokens: 16,
-            deepstack_visual_indexes: vec![0, 1],
-        };
+            deepstack_visual_indexes,
+        }
+    }
+
+    fn base_vision_varmap(
+        cfg: &Qwen3VlVisionConfig,
+        device: &<CpuRuntime as Runtime>::Device,
+    ) -> VarMap<CpuRuntime> {
         let h = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         let p = cfg.patch_size;
@@ -435,9 +475,9 @@ mod tests {
         let mut map = VarMap::<CpuRuntime>::new();
         let mut insert_fill = |name: &str, shape: &[usize], val: f32| {
             let t = if val == 0.0 {
-                Tensor::<CpuRuntime>::zeros(shape, DType::F32, &device).unwrap()
+                Tensor::<CpuRuntime>::zeros(shape, DType::F32, device).unwrap()
             } else {
-                Tensor::<CpuRuntime>::ones(shape, DType::F32, &device).unwrap()
+                Tensor::<CpuRuntime>::ones(shape, DType::F32, device).unwrap()
             };
             map.insert(name.into(), t);
         };
@@ -467,18 +507,54 @@ mod tests {
         insert_fill("mm.0.bias", &[merged], 0.0);
         insert_fill("mm.2.weight", &[proj, merged], 0.0);
         insert_fill("mm.2.bias", &[proj], 0.0);
+        map
+    }
 
+    fn insert_deepstack_merger(
+        map: &mut VarMap<CpuRuntime>,
+        device: &<CpuRuntime as Runtime>::Device,
+        key_idx: usize,
+        norm_w_dim: usize,
+        norm_b_dim: usize,
+        merged: usize,
+        proj: usize,
+    ) {
+        let prefix = format!("v.deepstack.{key_idx}");
+        map.insert(
+            format!("{prefix}.norm.weight"),
+            Tensor::<CpuRuntime>::ones(&[norm_w_dim], DType::F32, device).unwrap(),
+        );
+        map.insert(
+            format!("{prefix}.norm.bias"),
+            Tensor::<CpuRuntime>::zeros(&[norm_b_dim], DType::F32, device).unwrap(),
+        );
+        map.insert(
+            format!("{prefix}.fc1.weight"),
+            Tensor::<CpuRuntime>::zeros(&[merged, merged], DType::F32, device).unwrap(),
+        );
+        map.insert(
+            format!("{prefix}.fc1.bias"),
+            Tensor::<CpuRuntime>::zeros(&[merged], DType::F32, device).unwrap(),
+        );
+        map.insert(
+            format!("{prefix}.fc2.weight"),
+            Tensor::<CpuRuntime>::zeros(&[proj, merged], DType::F32, device).unwrap(),
+        );
+        map.insert(
+            format!("{prefix}.fc2.bias"),
+            Tensor::<CpuRuntime>::zeros(&[proj], DType::F32, device).unwrap(),
+        );
+    }
+
+    #[test]
+    fn deepstack_visual_taps_return_expected_shapes() {
+        let (client, device) = cpu_setup();
+        let cfg = small_vision_config(vec![0, 1]);
+        let merged = cfg.merged_width();
+        let proj = cfg.projection_dim;
+        let mut map = base_vision_varmap(&cfg, &device);
         for i in 0..cfg.deepstack_visual_indexes.len() {
-            insert_fill(&format!("v.deepstack.{i}.norm.weight"), &[merged], 1.0);
-            insert_fill(&format!("v.deepstack.{i}.norm.bias"), &[merged], 0.0);
-            insert_fill(
-                &format!("v.deepstack.{i}.fc1.weight"),
-                &[merged, merged],
-                0.0,
-            );
-            insert_fill(&format!("v.deepstack.{i}.fc1.bias"), &[merged], 0.0);
-            insert_fill(&format!("v.deepstack.{i}.fc2.weight"), &[proj, merged], 0.0);
-            insert_fill(&format!("v.deepstack.{i}.fc2.bias"), &[proj], 0.0);
+            insert_deepstack_merger(&mut map, &device, i, merged, merged, merged, proj);
         }
 
         let mut vb = VarBuilder::new(&mut map, &device);
@@ -492,5 +568,69 @@ mod tests {
         for feat in &deepstack {
             assert_eq!(feat.shape(), &[4, proj]);
         }
+    }
+
+    #[test]
+    fn deepstack_postshuffle_norm_keyed_by_layer_idx() {
+        let (client, device) = cpu_setup();
+        let cfg = small_vision_config(vec![1]);
+        let merged = cfg.merged_width();
+        let proj = cfg.projection_dim;
+        let mut map = base_vision_varmap(&cfg, &device);
+        // Keyed by ViT block index (1), not sequential merger index (0).
+        insert_deepstack_merger(&mut map, &device, 1, merged, merged, merged, proj);
+
+        let mut vb = VarBuilder::new(&mut map, &device);
+        let vision = Qwen3VlVision::from_varbuilder(&mut vb, &cfg).unwrap();
+        assert!(vision.deepstack_mergers[0].use_postshuffle_norm);
+
+        let pixels = Tensor::<CpuRuntime>::zeros(&[1, 3, 16, 16], DType::F32, &device).unwrap();
+        let (main, deepstack) = vision
+            .encode_tensor_with_deepstack(&client, &pixels)
+            .unwrap();
+        assert_eq!(main.shape(), &[4, proj]);
+        assert_eq!(deepstack.len(), 1);
+        assert_eq!(deepstack[0].shape(), &[4, proj]);
+    }
+
+    #[test]
+    fn deepstack_preshuffle_norm_uses_hidden_size() {
+        let (client, device) = cpu_setup();
+        let cfg = small_vision_config(vec![1]);
+        let h = cfg.hidden_size;
+        let merged = cfg.merged_width();
+        let proj = cfg.projection_dim;
+        let mut map = base_vision_varmap(&cfg, &device);
+        insert_deepstack_merger(&mut map, &device, 1, h, h, merged, proj);
+
+        let mut vb = VarBuilder::new(&mut map, &device);
+        let vision = Qwen3VlVision::from_varbuilder(&mut vb, &cfg).unwrap();
+        assert!(!vision.deepstack_mergers[0].use_postshuffle_norm);
+
+        let pixels = Tensor::<CpuRuntime>::zeros(&[1, 3, 16, 16], DType::F32, &device).unwrap();
+        let (main, deepstack) = vision
+            .encode_tensor_with_deepstack(&client, &pixels)
+            .unwrap();
+        assert_eq!(main.shape(), &[4, proj]);
+        assert_eq!(deepstack.len(), 1);
+        assert_eq!(deepstack[0].shape(), &[4, proj]);
+    }
+
+    #[test]
+    fn deepstack_rejects_mismatched_norm_shapes() {
+        let (_client, device) = cpu_setup();
+        let cfg = small_vision_config(vec![1]);
+        let h = cfg.hidden_size;
+        let merged = cfg.merged_width();
+        let proj = cfg.projection_dim;
+        let mut map = base_vision_varmap(&cfg, &device);
+        insert_deepstack_merger(&mut map, &device, 1, merged, h, merged, proj);
+
+        let mut vb = VarBuilder::new(&mut map, &device);
+        let err = match Qwen3VlVision::from_varbuilder(&mut vb, &cfg) {
+            Ok(_) => panic!("expected error for mismatched deepstack norm shapes"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::ModelError { .. }));
     }
 }

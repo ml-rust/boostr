@@ -84,22 +84,43 @@ impl Qwen3VlVisionConfig {
             .unwrap_or(1e-6);
         let image_mean = f32_triple(meta, "clip.vision.image_mean")?;
         let image_std = f32_triple(meta, "clip.vision.image_std")?;
-        let deepstack_visual_indexes = meta
-            .get_array("clip.vision.deepstack_visual_indexes")
-            .map(|arr| {
-                arr.iter()
-                    .map(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_u32().map(u64::from))
-                            .map(|n| n as usize)
-                            .ok_or_else(|| Error::ModelError {
-                                reason: "qwen3vl vision: clip.vision.deepstack_visual_indexes entry is not an integer".into(),
-                            })
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
+        let deepstack_visual_indexes = if let Some(arr) =
+            meta.get_array("clip.vision.deepstack_visual_indexes")
+        {
+            arr.iter()
+                .map(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_u32().map(u64::from))
+                        .map(|n| n as usize)
+                        .ok_or_else(|| Error::ModelError {
+                            reason: "qwen3vl vision: clip.vision.deepstack_visual_indexes entry is not an integer".into(),
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else if let Some(arr) = meta.get_array("clip.vision.is_deepstack_layers") {
+            if arr.len() != num_layers {
+                return Err(Error::ModelError {
+                    reason: format!(
+                        "qwen3vl vision: clip.vision.is_deepstack_layers has {} entries, want {num_layers}",
+                        arr.len()
+                    ),
+                });
+            }
+            let mut indexes = Vec::new();
+            for (idx, v) in arr.iter().enumerate() {
+                let is_tap = v.as_bool().ok_or_else(|| Error::ModelError {
+                    reason: format!(
+                        "qwen3vl vision: clip.vision.is_deepstack_layers[{idx}] is not a bool"
+                    ),
+                })?;
+                if is_tap {
+                    indexes.push(idx);
+                }
+            }
+            indexes
+        } else {
+            Vec::new()
+        };
 
         let cfg = Self {
             image_size,
@@ -330,6 +351,8 @@ pub(crate) fn bonsai2_test_config() -> Qwen3VlVisionConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::gguf::GgufValue;
+    use std::collections::HashMap;
 
     #[test]
     fn derived_sizes() {
@@ -348,5 +371,85 @@ mod tests {
         let mut cfg = bonsai2_test_config();
         cfg.num_heads = 7;
         assert!(cfg.check().is_err());
+    }
+
+    fn base_mmproj_kv() -> HashMap<String, GgufValue> {
+        let mut kv = HashMap::new();
+        kv.insert(
+            "general.architecture".into(),
+            GgufValue::String("clip".into()),
+        );
+        kv.insert(
+            "clip.projector_type".into(),
+            GgufValue::String(PROJECTOR_TYPE.into()),
+        );
+        kv.insert("clip.vision.image_size".into(), GgufValue::Uint32(16));
+        kv.insert("clip.vision.patch_size".into(), GgufValue::Uint32(4));
+        kv.insert("clip.vision.embedding_length".into(), GgufValue::Uint32(8));
+        kv.insert(
+            "clip.vision.feed_forward_length".into(),
+            GgufValue::Uint32(16),
+        );
+        kv.insert("clip.vision.block_count".into(), GgufValue::Uint32(4));
+        kv.insert(
+            "clip.vision.attention.head_count".into(),
+            GgufValue::Uint32(2),
+        );
+        kv.insert("clip.vision.projection_dim".into(), GgufValue::Uint32(12));
+        kv.insert(
+            "clip.vision.image_mean".into(),
+            GgufValue::Array(vec![GgufValue::Float32(0.5); 3]),
+        );
+        kv.insert(
+            "clip.vision.image_std".into(),
+            GgufValue::Array(vec![GgufValue::Float32(0.5); 3]),
+        );
+        kv
+    }
+
+    #[test]
+    fn from_gguf_parses_is_deepstack_layers_bool_array() {
+        let mut kv = base_mmproj_kv();
+        kv.insert(
+            "clip.vision.is_deepstack_layers".into(),
+            GgufValue::Array(vec![
+                GgufValue::Bool(false),
+                GgufValue::Bool(true),
+                GgufValue::Bool(false),
+                GgufValue::Bool(true),
+            ]),
+        );
+        let meta = GgufMetadata { kv };
+        let cfg = Qwen3VlVisionConfig::from_gguf(&meta).unwrap();
+        assert_eq!(cfg.deepstack_visual_indexes, vec![1, 3]);
+    }
+
+    #[test]
+    fn from_gguf_rejects_is_deepstack_layers_non_bool() {
+        let mut kv = base_mmproj_kv();
+        kv.insert(
+            "clip.vision.is_deepstack_layers".into(),
+            GgufValue::Array(vec![
+                GgufValue::Bool(false),
+                GgufValue::Uint32(1),
+                GgufValue::Bool(false),
+                GgufValue::Bool(true),
+            ]),
+        );
+        let meta = GgufMetadata { kv };
+        let err = Qwen3VlVisionConfig::from_gguf(&meta).unwrap_err();
+        assert!(matches!(err, Error::ModelError { .. }));
+    }
+
+    #[test]
+    fn from_gguf_rejects_is_deepstack_layers_length_mismatch() {
+        let mut kv = base_mmproj_kv();
+        kv.insert(
+            "clip.vision.is_deepstack_layers".into(),
+            GgufValue::Array(vec![GgufValue::Bool(false), GgufValue::Bool(true)]),
+        );
+        let meta = GgufMetadata { kv };
+        let err = Qwen3VlVisionConfig::from_gguf(&meta).unwrap_err();
+        assert!(matches!(err, Error::ModelError { .. }));
     }
 }

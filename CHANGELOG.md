@@ -9,6 +9,34 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- Attention configuration adds an optional interleaved rotary section field, so existing struct literals must set it.
+- Hugging Face configuration and rotary scaling types add optional interleaved section and flag fields, so existing struct literals must set them.
+- The gated delta net operator trait adds two required in-place single-token update methods that external implementors must provide.
+
+### Added
+
+- Moonshine v2 streaming speech recognition arrives behind an opt-in feature gate with a streaming audio frontend, encoder, decoder, and checkpoint loader.
+- Qwen3 vision-language models gain interleaved multi-section rotary positions, DeepStack feature mergers, a vision SafeTensors loader, prompt planning, and nested configuration unwrapping.
+- Qwen3.5 gains a multi-token prediction head, Hugging Face loaders, and a combined forward pass that returns hidden states with logits.
+- Encoder pipelines gain query and passage prefixes, pooling overrides, a classifier head with token-type embeddings, a GGUF reranker pipeline, and a static embedding pipeline.
+- Whisper language detection gains a helper that returns ordered per-language scores.
+- Smart Turn v3 gains GGUF and quantized SafeTensors loaders.
+- CUDA graph decode gains interleaved multi-section rotary graph support, in-place gated delta net state updates, and state cloning and copying helpers.
+
+### Changed
+
+- Quantized CPU matrix multiplication uses tiled AVX-512 VNNI and AVX2 kernels for 8-bit weights.
+- Single-token CUDA decode routes 4-bit, 5-bit, 6-bit, and 8-bit quantized matrix-vector multiplies to multi-warp kernels with two-column variants for K-quant formats.
+- Greedy token selection on CUDA uses a two-stage parallel argmax kernel.
+
+### Fixed
+
+- Qwen3.5 rotary position addition guards against integer overflow.
+- Qwen3 vision-language loading handles GGUF DeepStack layer flags and layer-keyed merger tensors.
+- CUDA graph-mode attention compiles cleanly with interleaved rotary operations enabled.
+
 ---
 
 ## [0.14.0] - 2026-12-18

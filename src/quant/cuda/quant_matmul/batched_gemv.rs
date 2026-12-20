@@ -171,15 +171,10 @@ pub(super) fn quant_matmul_batch_impl(
             let output_ptr = output.ptr();
             let weight_ptr = w.storage().ptr();
 
-            // Q4_K uses 2 warps × 2 rows/warp (4 cols/block, 64 threads);
-            // other formats use 1 col/block, 128 threads (4 warps).
-            let (grid_x, block_threads) = match w.format() {
-                QuantFormat::Q4K => (n_u32.div_ceil(4), 64),
-                _ => (n_u32, 128),
-            };
+            // MWR: one output column per block, 128 threads (4 warps)
             let cfg = LaunchConfig {
-                grid_dim: (grid_x, m_u32, 1),
-                block_dim: (block_threads, 1, 1),
+                grid_dim: (n_u32, m_u32, 1),
+                block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
 

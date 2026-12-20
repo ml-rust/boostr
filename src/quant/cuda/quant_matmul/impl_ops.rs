@@ -317,14 +317,8 @@ impl QuantMatmulOps<CudaRuntime> for CudaClient {
                 _ => unreachable!(),
             };
 
-            // Q4_K uses 4 warps × 1 gate+up pair/warp (4 cols/block);
-            // other formats use 1 col/block, 4 warps cooperating on K.
-            let grid_x = match gate_format {
-                QuantFormat::Q4K => n_u32.div_ceil(4),
-                _ => n_u32,
-            };
             let cfg = LaunchConfig {
-                grid_dim: (grid_x, m_u32, 1),
+                grid_dim: (n_u32, m_u32, 1),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };

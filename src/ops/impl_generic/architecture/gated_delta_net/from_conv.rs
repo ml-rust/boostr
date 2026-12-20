@@ -95,7 +95,7 @@ where
 
 /// Generic fallback for [`GatedDeltaNetOps::causal_conv1d_silu_step_inplace`].
 ///
-/// Transposes `[B, 1, C]` to `[B, C, 1]`, runs [`causal_conv1d`] and `silu`,
+/// Transposes `[B, 1, C]` to `[B, C, 1]`, runs [`causal_conv1d()`] and `silu`,
 /// transposes back to `[B, 1, C]`, and copies the updated window back into
 /// `conv_state` in place (preserving its buffer address).
 pub fn causal_conv1d_silu_step_inplace_impl<R, C>(

@@ -54,6 +54,52 @@ impl LoadedModel<numr::runtime::cuda::CudaRuntime> {
         }
     }
 
+    /// True when [`forward_mrope_graph_mode`](Self::forward_mrope_graph_mode)
+    /// serves this model: a Llama model whose blocks carry an IMROPE stream
+    /// selector (`mrope_selector`).
+    pub fn supports_mrope_graph_mode(&self) -> bool {
+        match self {
+            LoadedModel::Llama(m) => m.supports_mrope_graph_mode(),
+            LoadedModel::Multimodal(m) => m.llm().supports_mrope_graph_mode(),
+            _ => false,
+        }
+    }
+
+    /// Graph-mode decode forward for IMROPE Llama models. Gathers cos/sin rows
+    /// directly from `self.rope`'s full caches using device-resident
+    /// `mrope_positions` (`[4, 1]` I32), so `rope_pos` can differ from `kv_len`.
+    pub fn forward_mrope_graph_mode(
+        &self,
+        client: &numr::runtime::cuda::CudaClient,
+        input_ids: &numr::tensor::Tensor<numr::runtime::cuda::CudaRuntime>,
+        kv_cache: &crate::inference::LayeredKvCache<numr::runtime::cuda::CudaRuntime>,
+        device_scalars: &crate::inference::decode_graph::DeviceScalars,
+        mrope_positions: &numr::tensor::Tensor<numr::runtime::cuda::CudaRuntime>,
+    ) -> Result<numr::tensor::Tensor<numr::runtime::cuda::CudaRuntime>> {
+        match self {
+            LoadedModel::Llama(m) => m.forward_mrope_graph_mode(
+                client,
+                input_ids,
+                kv_cache,
+                device_scalars,
+                mrope_positions,
+            ),
+            LoadedModel::Multimodal(m) => m.llm().forward_mrope_graph_mode(
+                client,
+                input_ids,
+                kv_cache,
+                device_scalars,
+                mrope_positions,
+            ),
+            _ => Err(Error::ModelError {
+                reason: format!(
+                    "{} does not support IMROPE CUDA graph mode",
+                    self.model_type()
+                ),
+            }),
+        }
+    }
+
     /// True when [`forward_qwen35_graph_mode`](Self::forward_qwen35_graph_mode)
     /// serves this model: a `qwen35` hybrid whose GDN state and KV cache both
     /// carry across graph replays in place.

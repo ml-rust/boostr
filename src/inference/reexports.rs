@@ -5,7 +5,7 @@ pub use super::decision::{
     TemperatureBounds, TemperatureFit, TemperaturePolicy,
 };
 #[cfg(feature = "cuda")]
-pub use super::decode_graph::{DecodeGraph, DeviceScalars, PagedDecodeGraph};
+pub use super::decode_graph::{DecodeGraph, DeviceScalars, MropeDecodeGraph, PagedDecodeGraph};
 pub use super::gdn_state::{GdnState, LayeredGdnState};
 pub use super::generate::{GenerateOptions, generate_greedy};
 pub use super::kv_cache::{

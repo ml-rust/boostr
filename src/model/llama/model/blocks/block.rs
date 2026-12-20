@@ -279,10 +279,7 @@ impl<R: Runtime<DType = DType>> LlamaBlock<R> {
         self.post_attention(client, &x, &normed, &attn_out, true)
     }
 
-    /// Whether this block is the plain Llama block that the CUDA graph
-    /// paths implement.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    pub(crate) fn is_plain_llama(&self) -> bool {
+    fn is_graph_llama_base(&self) -> bool {
         let plain_mlp = match &self.mlp {
             LlamaFfn::Dense(m) => {
                 m.gate_proj.is_some() && m.activation == crate::model::config::MlpActivation::Silu
@@ -296,8 +293,21 @@ impl<R: Runtime<DType = DType>> LlamaBlock<R> {
             && self.self_attn.softcap.is_none()
             && self.self_attn.clip_qkv.is_none()
             && !self.self_attn.use_alibi
-            && self.self_attn.mrope_selector.is_none()
             && plain_mlp
+    }
+
+    /// Whether this block is the plain Llama block that the CUDA graph
+    /// paths implement.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn is_plain_llama(&self) -> bool {
+        self.is_graph_llama_base() && self.self_attn.mrope_selector.is_none()
+    }
+
+    /// Whether this block is a Llama block with an IMROPE stream selector
+    /// that the IMROPE CUDA graph path implements.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn is_mrope_llama(&self) -> bool {
+        self.is_graph_llama_base() && self.self_attn.mrope_selector.is_some()
     }
 }
 
@@ -334,15 +344,59 @@ impl LlamaBlock<numr::runtime::cuda::CudaRuntime> {
             + numr::ops::CompareOps<numr::runtime::cuda::CudaRuntime>
             + numr::ops::ConditionalOps<numr::runtime::cuda::CudaRuntime>,
     {
+        self.forward_graph_mode_with_mrope(
+            client,
+            x,
+            prev_mlp_out,
+            cos_slice,
+            sin_slice,
+            kv_cache,
+            device_scalars,
+            None,
+        )
+    }
+
+    /// Forward pass for CUDA graph capture / replay with optional 4-stream
+    /// IMROPE `mrope_positions` (`[4, 1]`, I32 or I64).
+    /// Returns `(h, mlp_out)` to defer the residual add to the next layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_graph_mode_with_mrope(
+        &self,
+        client: &numr::runtime::cuda::CudaClient,
+        x: &Var<numr::runtime::cuda::CudaRuntime>,
+        prev_mlp_out: Option<&Var<numr::runtime::cuda::CudaRuntime>>,
+        cos_slice: &Var<numr::runtime::cuda::CudaRuntime>,
+        sin_slice: &Var<numr::runtime::cuda::CudaRuntime>,
+        kv_cache: &KvCache<numr::runtime::cuda::CudaRuntime>,
+        device_scalars: &crate::inference::decode_graph::DeviceScalars,
+        mrope_positions: Option<&Tensor<numr::runtime::cuda::CudaRuntime>>,
+    ) -> Result<(
+        Var<numr::runtime::cuda::CudaRuntime>,
+        Var<numr::runtime::cuda::CudaRuntime>,
+    )>
+    where
+        numr::runtime::cuda::CudaClient: crate::model::traits::ModelClient<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::TensorOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::ScalarOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::ReduceOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::IndexingOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::ShapeOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::ActivationOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::BinaryOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::UnaryOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::CompareOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::ConditionalOps<numr::runtime::cuda::CudaRuntime>,
+    {
         let (normed, x) = self.pre_attention(client, x, prev_mlp_out)?;
 
-        let attn_out = self.self_attn.forward_graph_mode(
+        let attn_out = self.self_attn.forward_graph_mode_with_mrope(
             client,
             &normed,
             cos_slice,
             sin_slice,
             kv_cache,
             device_scalars,
+            mrope_positions,
         )?;
 
         self.post_attention(client, &x, &normed, &attn_out, true)

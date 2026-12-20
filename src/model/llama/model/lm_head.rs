@@ -257,4 +257,26 @@ impl<R: Runtime<DType = DType>> super::Llama<R> {
             ),
         })
     }
+
+    /// True when every block is a plain Llama block with an IMROPE stream
+    /// selector (`mrope_selector`), served by `forward_mrope_graph_mode`.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub fn supports_mrope_graph_mode(&self) -> bool {
+        self.config.block.is_llama() && self.layers.iter().all(|l| l.is_mrope_llama())
+    }
+
+    /// An error unless every block satisfies [`Self::supports_mrope_graph_mode`].
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn ensure_mrope_llama(&self, path: &str) -> Result<()> {
+        if self.supports_mrope_graph_mode() {
+            return Ok(());
+        }
+        Err(Error::ModelError {
+            reason: format!(
+                "the {path} path runs Llama blocks with IMROPE only; model type '{}' \
+                 does not match. Run it without IMROPE graph mode",
+                self.config.model_type
+            ),
+        })
+    }
 }

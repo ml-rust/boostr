@@ -39,6 +39,47 @@ impl LlamaAttention<numr::runtime::cuda::CudaRuntime> {
             + numr::ops::CompareOps<numr::runtime::cuda::CudaRuntime>
             + numr::ops::ConditionalOps<numr::runtime::cuda::CudaRuntime>,
     {
+        self.forward_graph_mode_with_mrope(
+            client,
+            x,
+            cos_slice,
+            sin_slice,
+            kv_cache,
+            device_scalars,
+            None,
+        )
+    }
+
+    /// Graph-mode attention forward with optional 4-stream IMROPE
+    /// `mrope_positions` (`[4, 1]`, I32 or I64).
+    ///
+    /// When `self.mrope_selector` and `mrope_positions` are both `Some`,
+    /// `cos_slice`/`sin_slice` are the full RoPE caches and
+    /// `mrope_interleaved_fused` gathers each frequency pair's row on device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_graph_mode_with_mrope(
+        &self,
+        client: &numr::runtime::cuda::CudaClient,
+        x: &Var<numr::runtime::cuda::CudaRuntime>,
+        cos_slice: &Var<numr::runtime::cuda::CudaRuntime>,
+        sin_slice: &Var<numr::runtime::cuda::CudaRuntime>,
+        kv_cache: &KvCache<numr::runtime::cuda::CudaRuntime>,
+        device_scalars: &crate::inference::decode_graph::DeviceScalars,
+        mrope_positions: Option<&numr::tensor::Tensor<numr::runtime::cuda::CudaRuntime>>,
+    ) -> Result<Var<numr::runtime::cuda::CudaRuntime>>
+    where
+        numr::runtime::cuda::CudaClient: crate::model::traits::ModelClient<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::TensorOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::ScalarOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::ReduceOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::IndexingOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::ShapeOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::ActivationOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::BinaryOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::UnaryOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::CompareOps<numr::runtime::cuda::CudaRuntime>
+            + numr::ops::ConditionalOps<numr::runtime::cuda::CudaRuntime>,
+    {
         use crate::inference::decode_graph::insert_and_decode_attention;
 
         let shape = x.shape().to_vec();
@@ -53,7 +94,7 @@ impl LlamaAttention<numr::runtime::cuda::CudaRuntime> {
         )?;
         let (q, k, v) = (&qkv[0], &qkv[1], &qkv[2]);
 
-        // Reshape to [B, S, H, D] then permute to [B, H, S, D]
+        // Reshape to [B, S, H, D]
         let q = var_reshape(q, &[batch, seq_len, self.num_heads, self.head_dim])
             .map_err(Error::Numr)?;
         let k = var_reshape(k, &[batch, seq_len, self.num_kv_heads, self.head_dim])
@@ -61,19 +102,50 @@ impl LlamaAttention<numr::runtime::cuda::CudaRuntime> {
         let v = var_reshape(v, &[batch, seq_len, self.num_kv_heads, self.head_dim])
             .map_err(Error::Numr)?;
 
-        let q = numr::autograd::var_permute(&q, &[0, 2, 1, 3]).map_err(Error::Numr)?;
-        let k = numr::autograd::var_permute(&k, &[0, 2, 1, 3]).map_err(Error::Numr)?;
+        let (q, k) =
+            if let (Some(selector), Some(pos)) = (self.mrope_selector.as_ref(), mrope_positions) {
+                // Q/K norms operate on the last dimension (head_dim).
+                let (q, k) = self.apply_qk_norms(client, &q, &k)?;
+                let q = client.mrope_interleaved_fused(
+                    &q,
+                    cos_slice,
+                    sin_slice,
+                    pos,
+                    selector,
+                    self.head_dim,
+                )?;
+                let k = client.mrope_interleaved_fused(
+                    &k,
+                    cos_slice,
+                    sin_slice,
+                    pos,
+                    selector,
+                    self.head_dim,
+                )?;
+                let q = var_contiguous(
+                    &numr::autograd::var_permute(&q, &[0, 2, 1, 3]).map_err(Error::Numr)?,
+                )?;
+                let k = var_contiguous(
+                    &numr::autograd::var_permute(&k, &[0, 2, 1, 3]).map_err(Error::Numr)?,
+                )?;
+                (q, k)
+            } else {
+                // Permute to [B, H, S, D]
+                let q = numr::autograd::var_permute(&q, &[0, 2, 1, 3]).map_err(Error::Numr)?;
+                let k = numr::autograd::var_permute(&k, &[0, 2, 1, 3]).map_err(Error::Numr)?;
+
+                let q = var_contiguous(&q)?;
+                let k = var_contiguous(&k)?;
+
+                // Optional Q/K layer norms (Command-R, Cohere) — applied before RoPE
+                let (q, k) = self.apply_qk_norms(client, &q, &k)?;
+
+                // Apply RoPE or skip for ALiBi models
+                self.apply_rotary_if_needed(client, q, k, cos_slice, sin_slice)?
+            };
+
         let v = numr::autograd::var_permute(&v, &[0, 2, 1, 3]).map_err(Error::Numr)?;
-
-        let q = var_contiguous(&q)?;
-        let k = var_contiguous(&k)?;
         let v = var_contiguous(&v)?;
-
-        // Optional Q/K layer norms (Command-R, Cohere) — applied before RoPE
-        let (q, k) = self.apply_qk_norms(client, &q, &k)?;
-
-        // Apply RoPE or skip for ALiBi models
-        let (q, k) = self.apply_rotary_if_needed(client, q, k, cos_slice, sin_slice)?;
 
         // Insert K/V into the full-capacity cache at the device-side write_pos,
         // then decode attention against it with device-side seq_len_k.

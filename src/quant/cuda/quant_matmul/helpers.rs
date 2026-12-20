@@ -1,7 +1,7 @@
 //! Shared helpers for CUDA quantized matmul operations.
 
 use crate::error::{Error, Result};
-use crate::quant::KernelContract;
+use crate::quant::{KernelContract, QuantFormat, QuantTensor};
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::safe::LaunchConfig;
 use numr::dtype::DType;
@@ -19,6 +19,25 @@ use super::super::kernels::{self, QUANT_ACT_MODULE};
 /// declaring anything more specific is refused at entry.
 pub(super) const BLOCK_CONTRACT: KernelContract =
     KernelContract::ggml_reference("cuda ggml block matmul");
+
+/// Route `M = 1` Q4_K decode directly to the `mwr` GEMV kernel (and fused
+/// SwiGLU) when `k` is a multiple of 256. Avoids MMQ `gemv1` split-K fixup
+/// launches and 19 KB shared-memory staging during decode.
+#[inline]
+pub(super) fn prefer_q4k_mwr_gemv1(m: usize, format: QuantFormat, k: usize) -> bool {
+    m == 1 && format == QuantFormat::Q4K && k.is_multiple_of(256)
+}
+
+/// Batch equivalent of [`prefer_q4k_mwr_gemv1`]: true when `m == 1`, `k` is a
+/// multiple of 256, and every weight in `weights` is `Q4_K`.
+#[inline]
+pub(super) fn prefer_q4k_mwr_gemv1_batch(
+    m: usize,
+    weights: &[&QuantTensor<CudaRuntime>],
+    k: usize,
+) -> bool {
+    m == 1 && k.is_multiple_of(256) && weights.iter().all(|w| w.format() == QuantFormat::Q4K)
+}
 
 /// Validate input is F32 and extract (M, K).
 pub(super) fn validate_input_cuda(input: &Tensor<CudaRuntime>) -> Result<(usize, usize)> {

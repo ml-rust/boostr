@@ -21,7 +21,7 @@ use super::super::kernels::{
     self, GEMV_Q2_K_MODULE, GEMV_Q3_K_MODULE, GEMV_Q5_K_MODULE, QUANT_GEMV_MODULE,
 };
 use super::format_dispatch::{feat_major_format, gemv_max_m};
-use super::helpers::{BLOCK_CONTRACT, quantize_activation_q8_1};
+use super::helpers::{BLOCK_CONTRACT, prefer_q4k_mwr_gemv1_batch, quantize_activation_q8_1};
 use super::mmq_feat_major;
 
 /// Batched quantized matmul: the feature-major MMQ kernels over one shared
@@ -71,7 +71,12 @@ pub(super) fn quant_matmul_batch_impl(
         )
     });
     let device_index = activation.device().id();
-    if let Some(outputs) = mmq_batch(client, activation, &act_contig, weights, m, k)? {
+    // Skip MMQ for M = 1 Q4_K decode to avoid split-K fixup and 19 KB
+    // shared-memory staging; the dp4a loop below shares one Q8_1 activation
+    // quant across all weights and runs `quant_gemv_q4_k_q8_1_mwr` directly.
+    if !prefer_q4k_mwr_gemv1_batch(m, weights, k)
+        && let Some(outputs) = mmq_batch(client, activation, &act_contig, weights, m, k)?
+    {
         return Ok(outputs);
     }
     // The batch takes the GEMV kernels only where the single-weight dispatch

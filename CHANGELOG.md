@@ -9,6 +9,10 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+---
+
+## [0.15.0] - 2026-12-20
+
 ### Breaking
 
 - Attention configuration adds an optional interleaved rotary section field, so existing struct literals must set it.

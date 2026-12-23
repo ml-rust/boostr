@@ -243,13 +243,18 @@ mod tests {
             &[r#"{"a":1,"b":2}"#],
             &[r#"{"a": 1,"b":2}"#, r#" {"a":1,"b":2}"#],
         );
+        let run_only = SchemaOptions {
+            max_indent: 0,
+            ..opts()
+        };
         check(
-            &dfa(schema, &opts()),
+            &dfa(schema, &run_only),
             &[r#"{"a": 1, "b": 2}"#, "{\n \"a\" : 1 ,\n \"b\":2\n}"],
             &["{\n  \"a\": 1, \"b\": 2}", r#"{"a":   1,"b":2}"#],
         );
         let wide = SchemaOptions {
             max_whitespace: 4,
+            max_indent: 0,
             ..opts()
         };
         check(

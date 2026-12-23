@@ -1962,7 +1962,7 @@ extern "C" __global__ __launch_bounds__(MMQ_THREADS) void quant_mmq_q8_0_q8_1(
 // lives in decode.cuh as q4k_scale_min, included above.
 
 // ============================================================================
-// Q4_K x Q8_1 -> f32  (MMQ)
+// Q4_K and Q5_K x Q8_1 -> f32  (MMQ)
 //
 // Same tiling as `quant_mmq_q8_0_q8_1`; see that kernel for why the tiles are
 // int8 and why they are indexed [k4][lane].
@@ -1976,8 +1976,13 @@ extern "C" __global__ __launch_bounds__(MMQ_THREADS) void quant_mmq_q8_0_q8_1(
 //
 // A Q4_K 32-element sub-block has ONE scale and ONE minimum, so both are
 // constant across the staged block and are applied once.
+//
+// Q5_K has the same scales, minimums and low nibbles. Its fifth bits sit in the
+// 32 bytes before the nibbles: bit `j` of byte `e` belongs to element `e` of
+// sub-block `j`. `FIFTH_BIT` adds them; everything else is shared.
 // ============================================================================
-extern "C" __global__ __launch_bounds__(MMQ_THREADS) void quant_mmq_q4_k_q8_1(
+template <bool FIFTH_BIT>
+static __device__ __forceinline__ void mmq_k_asym_q8_1(
     const unsigned char* __restrict__ q8_act,
     const unsigned char* __restrict__ weight,
     float* __restrict__ output,
@@ -1988,6 +1993,9 @@ extern "C" __global__ __launch_bounds__(MMQ_THREADS) void quant_mmq_q4_k_q8_1(
     __shared__ float s_wd[MMQ_BN];   // d * scale
     __shared__ float s_wm[MMQ_BN];   // dmin * minimum
     __shared__ float s_ad[MMQ_BM];
+
+    const unsigned int block_bytes = FIFTH_BIT ? 176 : 144;
+    const unsigned int nibbles = FIFTH_BIT ? 48 : 16;
 
     const unsigned int tid = threadIdx.x;
     const unsigned int lane = tid % WARP_SIZE;
@@ -2026,7 +2034,7 @@ extern "C" __global__ __launch_bounds__(MMQ_THREADS) void quant_mmq_q4_k_q8_1(
             float sm = 0.0f;
             if (gcol < N) {
                 const unsigned char* blk =
-                    weight + ((unsigned long long)gcol * supers + sup) * 144;
+                    weight + ((unsigned long long)gcol * supers + sup) * block_bytes;
                 const float d = __half2float(*reinterpret_cast<const __half*>(blk));
                 const float dmin = __half2float(*reinterpret_cast<const __half*>(blk + 2));
                 int scale;
@@ -2034,11 +2042,15 @@ extern "C" __global__ __launch_bounds__(MMQ_THREADS) void quant_mmq_q4_k_q8_1(
                 q4k_scale_min(blk + 4, (int)j, &scale, &minimum);
                 sd = d * (float)scale;
                 sm = dmin * (float)minimum;
-                // 144 is 16-aligned and every offset here is a multiple of 4,
-                // so a plain int load is aligned.
+                // Both block sizes are 16-aligned and every offset here is a
+                // multiple of 4, so a plain int load is aligned.
                 const int v = *reinterpret_cast<const int*>(
-                    blk + 16 + (j / 2) * 32 + stage_k4 * 4);
+                    blk + nibbles + (j / 2) * 32 + stage_k4 * 4);
                 packed = (j & 1) ? ((v >> 4) & 0x0F0F0F0F) : (v & 0x0F0F0F0F);
+                if (FIFTH_BIT) {
+                    const int h = *reinterpret_cast<const int*>(blk + 16 + stage_k4 * 4);
+                    packed |= ((h >> j) & 0x01010101) << 4;
+                }
             }
             s_w[stage_k4][c] = packed;
             if (stage_k4 == 0) {
@@ -2112,6 +2124,24 @@ extern "C" __global__ __launch_bounds__(MMQ_THREADS) void quant_mmq_q4_k_q8_1(
             if (c < N) output[(unsigned long long)r * N + c] = acc[u][v];
         }
     }
+}
+
+extern "C" __global__ __launch_bounds__(MMQ_THREADS) void quant_mmq_q4_k_q8_1(
+    const unsigned char* __restrict__ q8_act,
+    const unsigned char* __restrict__ weight,
+    float* __restrict__ output,
+    unsigned int M, unsigned int K, unsigned int N
+) {
+    mmq_k_asym_q8_1<false>(q8_act, weight, output, M, K, N);
+}
+
+extern "C" __global__ __launch_bounds__(MMQ_THREADS) void quant_mmq_q5_k_q8_1(
+    const unsigned char* __restrict__ q8_act,
+    const unsigned char* __restrict__ weight,
+    float* __restrict__ output,
+    unsigned int M, unsigned int K, unsigned int N
+) {
+    mmq_k_asym_q8_1<true>(q8_act, weight, output, M, K, N);
 }
 
 // ============================================================================

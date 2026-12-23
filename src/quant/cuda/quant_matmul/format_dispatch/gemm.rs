@@ -134,8 +134,8 @@ pub(in crate::quant::cuda::quant_matmul) fn dispatch_matmul(
     // tile-parallel grid and a split-K pair internally; both give the same
     // bits. `Ok(None)` means no compiled variant fits the device, and the
     // fallback below still serves the shape: the per-format
-    // `quant_mmq_*_q8_1_mma` kernel where one exists, and for Q4_0, Q4_1,
-    // Q5_0, Q5_1, Q5_K, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S,
+    // `quant_mmq_*_q8_1` kernel where one exists, and for Q4_0, Q4_1,
+    // Q5_0, Q5_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S,
     // IQ3_XXS, IQ3_S, IQ1_S, PQ2_0, Q2_0, Q1_0 and PTQ1_0 the
     // dequantize-then-f32 GEMM named by `kernel_name` above, which is the
     // only other GEMM path any of them has. A new format joins by adding a
@@ -158,12 +158,12 @@ pub(in crate::quant::cuda::quant_matmul) fn dispatch_matmul(
         return Ok(Some(()));
     }
 
-    // Q8_0, Q4_K and Q6_K take the MMQ path: int8 tiles in shared memory and
+    // Q8_0, Q4_K, Q5_K and Q6_K take the MMQ path: int8 tiles in shared memory and
     // dp4a, the same shape the GEMV's dp4a path uses, but reusing the weight
     // tile across a 128-row batch tile instead of re-reading it per output row.
     // The K-quants additionally need K to be a whole number of 256-element
     // super-blocks, which their own layout already guarantees.
-    // All three need sm_80 for their `_mma` kernels (each in its format's
+    // All but Q5_K have an sm_80 `_mma` kernel here (each in its format's
     // `quant_mmq_mma_<fmt>` module). Below sm_80 each falls back to its dp4a kernel
     // (module `QUANT_GEMV_MODULE`). Both produce bit-identical output.
     // `caps.int8_mma_m16n8k32` names the `m16n8k32` shape, but Q6_K's `_mma`
@@ -189,6 +189,11 @@ pub(in crate::quant::cuda::quant_matmul) fn dispatch_matmul(
             } else {
                 Some(("quant_mmq_q4_k_q8_1", QUANT_GEMV_MODULE))
             }
+        }
+        // Reached below sm_80 only: a device with int8 MMA took the
+        // feature-major kernel above.
+        QuantFormat::Q5K if k.is_multiple_of(256) => {
+            Some(("quant_mmq_q5_k_q8_1", QUANT_GEMV_MODULE))
         }
         QuantFormat::Q6K if k.is_multiple_of(256) => {
             let caps = numr::runtime::cuda::CudaDevice::new(device_index)

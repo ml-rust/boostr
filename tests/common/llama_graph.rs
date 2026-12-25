@@ -311,6 +311,7 @@ fn llama_config_from_gguf(metadata: &GgufMetadata) -> Result<UniversalConfig, St
             head_dim,
             rope_theta,
             rope_scaling: None,
+            rope_sections: None,
             kv_latent_dim: None,
             q_latent_dim: None,
             d_rope: None,

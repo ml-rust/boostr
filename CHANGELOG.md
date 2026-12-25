@@ -9,6 +9,10 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A negative `INT32` in GGUF metadata no longer reads as a huge `u32` through `GgufValue::as_u32`. `tokenizer.ggml.*_token_id` set to `-1` (no such token) now reads as absent instead of `4294967295`.
+
 ---
 
 ## [0.15.0] - 2026-12-20

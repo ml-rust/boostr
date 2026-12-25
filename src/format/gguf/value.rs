@@ -31,7 +31,9 @@ impl GgufValue {
             GgufValue::Uint8(v) => Some(*v as u32),
             GgufValue::Uint16(v) => Some(*v as u32),
             GgufValue::Uint32(v) => Some(*v),
-            GgufValue::Int32(v) => Some(*v as u32),
+            // why: a writer that stores "no such token" as -1 must read back
+            // as absent, not as id 4294967295.
+            GgufValue::Int32(v) => u32::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -116,5 +118,11 @@ mod tests {
         let n = GgufValue::Uint32(42);
         assert_eq!(n.as_u32(), Some(42));
         assert_eq!(n.as_u64(), Some(42));
+    }
+
+    #[test]
+    fn test_negative_int32_is_not_a_u32() {
+        assert_eq!(GgufValue::Int32(-1).as_u32(), None);
+        assert_eq!(GgufValue::Int32(7).as_u32(), Some(7));
     }
 }

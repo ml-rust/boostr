@@ -31,7 +31,7 @@ impl GgufValue {
             GgufValue::Uint8(v) => Some(*v as u32),
             GgufValue::Uint16(v) => Some(*v as u32),
             GgufValue::Uint32(v) => Some(*v),
-            GgufValue::Int32(v) => Some(*v as u32),
+            GgufValue::Int32(v) => u32::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -52,12 +52,11 @@ impl GgufValue {
         }
     }
 
+    /// Any integer payload that is not negative.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            GgufValue::Uint32(v) => Some(*v as u64),
             GgufValue::Uint64(v) => Some(*v),
-            GgufValue::Int64(v) => Some(*v as u64),
-            _ => None,
+            _ => self.as_i64().and_then(|v| u64::try_from(v).ok()),
         }
     }
 
@@ -83,7 +82,8 @@ impl GgufValue {
         }
     }
 
-    /// Widening accessor for any signed or unsigned integer payload.
+    /// Widening accessor for any signed or unsigned integer payload that an
+    /// `i64` can hold.
     ///
     /// Used for GGUF arrays (`prism.hadamard.sign_widths`/`sign_values`) that
     /// the writer stores as `INT32`, so callers do not have to special-case
@@ -96,7 +96,7 @@ impl GgufValue {
             GgufValue::Int16(v) => Some(*v as i64),
             GgufValue::Uint32(v) => Some(*v as i64),
             GgufValue::Int32(v) => Some(*v as i64),
-            GgufValue::Uint64(v) => Some(*v as i64),
+            GgufValue::Uint64(v) => i64::try_from(*v).ok(),
             GgufValue::Int64(v) => Some(*v),
             _ => None,
         }
@@ -116,5 +116,16 @@ mod tests {
         let n = GgufValue::Uint32(42);
         assert_eq!(n.as_u32(), Some(42));
         assert_eq!(n.as_u64(), Some(42));
+    }
+
+    #[test]
+    fn a_value_that_does_not_fit_is_refused() {
+        assert_eq!(GgufValue::Int32(7).as_u32(), Some(7));
+        assert_eq!(GgufValue::Int32(-1).as_u32(), None);
+        assert_eq!(GgufValue::Int32(7).as_u64(), Some(7));
+        assert_eq!(GgufValue::Int64(-1).as_u64(), None);
+        assert_eq!(GgufValue::Uint8(7).as_u64(), Some(7));
+        assert_eq!(GgufValue::Uint64(u64::MAX).as_u64(), Some(u64::MAX));
+        assert_eq!(GgufValue::Uint64(u64::MAX).as_i64(), None);
     }
 }

@@ -77,6 +77,7 @@ impl SafeTensors {
             })?;
 
         let (tensors, metadata) = parse_header(&header_buf)?;
+        check_extents(&tensors, file_size - 8 - header_size)?;
         Ok(SafeTensors {
             source: Source::File(file),
             data_offset: 8 + header_size,
@@ -110,16 +111,7 @@ impl SafeTensors {
                 ),
             })?;
         let (tensors, metadata) = parse_header(&bytes[8..header_end])?;
-        let data_len = bytes.len() - header_end;
-        let out_of_range = |t: &&TensorInfo| t.data_end > data_len || t.data_start > t.data_end;
-        if let Some(info) = tensors.values().find(out_of_range) {
-            return Err(Error::ModelError {
-                reason: format!(
-                    "tensor '{}' data_offsets [{}, {}] exceed the {data_len}-byte data section",
-                    info.name, info.data_start, info.data_end
-                ),
-            });
-        }
+        check_extents(&tensors, (bytes.len() - header_end) as u64)?;
         Ok(SafeTensors {
             source: Source::Memory(bytes),
             data_offset: 8 + header_size,
@@ -188,6 +180,44 @@ impl SafeTensors {
     }
 }
 
+/// Checks that every tensor lies inside the `data_len` bytes after the header
+/// and holds exactly the bytes its shape and dtype need.
+///
+/// Loading trusts both: a shape larger than its data would read past the
+/// tensor's buffer.
+fn check_extents(tensors: &HashMap<String, TensorInfo>, data_len: u64) -> Result<()> {
+    for info in tensors.values() {
+        let (start, end) = (info.data_start, info.data_end);
+        if start > end || end as u64 > data_len {
+            return Err(Error::ModelError {
+                reason: format!(
+                    "tensor '{}' data_offsets [{start}, {end}] exceed the {data_len}-byte data \
+                     section",
+                    info.name
+                ),
+            });
+        }
+        let needed = info
+            .shape
+            .iter()
+            .try_fold(info.dtype.size_in_bytes(), |bytes, &dim| {
+                bytes.checked_mul(dim)
+            });
+        if needed != Some(end - start) {
+            return Err(Error::ModelError {
+                reason: format!(
+                    "tensor '{}' of {:?} {:?} does not fit its {} bytes of data",
+                    info.name,
+                    info.dtype,
+                    info.shape,
+                    end - start
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Tensor table and `__metadata__` of a SafeTensors JSON header.
 type ParsedHeader = (HashMap<String, TensorInfo>, HashMap<String, String>);
 
@@ -239,8 +269,11 @@ fn parse_header(header_buf: &[u8]) -> Result<ParsedHeader> {
                     reason: format!("tensor '{key}' missing shape"),
                 })?
                 .iter()
-                .filter_map(|v| v.as_u64().map(|n| n as usize))
-                .collect();
+                .map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                .collect::<Option<_>>()
+                .ok_or_else(|| Error::ModelError {
+                    reason: format!("tensor '{key}' has a shape that is not whole numbers"),
+                })?;
 
             let offsets = obj
                 .get("data_offsets")
@@ -379,6 +412,49 @@ pub(super) mod tests {
             "error should name the tensor: {msg}"
         );
         assert!(SafeTensors::from_bytes(vec![1, 2, 3]).is_err());
+    }
+
+    /// A file whose one F32 tensor `w` claims `shape` and `offsets` over eight
+    /// bytes of data.
+    fn claiming(shape: &str, offsets: &str) -> NamedTempFile {
+        let header =
+            format!(r#"{{"w":{{"dtype":"F32","shape":{shape},"data_offsets":{offsets}}}}}"#);
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header.as_bytes()).unwrap();
+        file.write_all(&[0u8; 8]).unwrap();
+        file.flush().unwrap();
+        file
+    }
+
+    /// A tensor that is not exactly the bytes its shape needs, or that lies
+    /// outside the file, is refused before anything loads it.
+    #[test]
+    fn a_tensor_that_does_not_fit_its_data_is_refused() {
+        let good = claiming("[2]", "[0,8]");
+        assert!(SafeTensors::open(good.path()).is_ok());
+        for (shape, offsets) in [
+            ("[1000]", "[0,8]"),
+            ("[1]", "[0,8]"),
+            ("[2]", "[8,0]"),
+            ("[2]", "[8,16]"),
+            ("[2]", "[0,18446744073709551615]"),
+            ("[4611686018427387904,4]", "[0,0]"),
+            ("[2,-1]", "[0,8]"),
+            ("[2,1.5]", "[0,8]"),
+        ] {
+            let bad = claiming(shape, offsets);
+            assert!(
+                SafeTensors::open(bad.path()).is_err(),
+                "opened: shape {shape}, offsets {offsets}"
+            );
+            let bytes = std::fs::read(bad.path()).unwrap();
+            assert!(
+                SafeTensors::from_bytes(bytes).is_err(),
+                "read: shape {shape}, offsets {offsets}"
+            );
+        }
     }
 
     #[test]

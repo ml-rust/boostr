@@ -104,7 +104,7 @@ impl Gguf {
 
         // Read all quantized source bytes once (they are compressed; ~¼ the
         // size of the f32 output).
-        let abs_offset = self.data_offset + info.offset;
+        let abs_offset = self.absolute_offset(&info)?;
         let raw = self.read_slice(abs_offset, expected_bytes, name)?;
 
         // Allocate the destination tensor on the device.

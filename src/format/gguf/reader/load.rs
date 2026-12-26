@@ -137,7 +137,12 @@ impl Gguf {
                     ),
                 })?;
                 let numel: usize = shape.iter().product();
-                let row_k = info.shape[0]; // innermost dim (before reversal) = K per row
+                // Innermost dim (before reversal) = K per row.
+                let row_k = info.shape.first().copied().unwrap_or(1);
+                if numel == 0 {
+                    return Tensor::<R>::from_slice(&[0.0f32; 0], &shape, device)
+                        .map_err(Error::Numr);
+                }
                 let row_bytes = format.storage_bytes(row_k)?;
                 let n_rows = numel / row_k;
                 let expected_bytes = n_rows * row_bytes;

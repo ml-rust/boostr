@@ -9,6 +9,14 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Opening a SafeTensors file refuses a tensor whose data does not match its shape; loading one could read memory outside the tensor.
+- A damaged GGUF file returns an error instead of ending the process or asking for far more memory than the file holds.
+- GGUF version 1 files load; their 32-bit lengths were read as 64-bit ones.
+- A negative integer in GGUF metadata is no longer read as a huge positive one.
+- A GGUF tensor with no elements loads as an empty tensor instead of dividing by zero.
+
 ---
 
 ## [0.15.0] - 2026-12-20

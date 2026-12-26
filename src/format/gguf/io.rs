@@ -80,18 +80,55 @@ pub(super) fn read_f64<R: Read>(r: &mut R) -> Result<f64> {
 
 // ── String / value / KV / tensor-info parsing ──────────────────────
 
-pub(super) fn read_string<R: Read>(r: &mut R, _version: u32) -> Result<String> {
-    let len = read_u64(r)? as usize;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).map_err(|e| Error::ModelError {
-        reason: format!("IO error: {e}"),
-    })?;
+/// Elements to reserve room for before any has been read. Lengths come from the
+/// file, so a corrupt one must not size an allocation; past this the buffer
+/// grows with what is really there.
+const MAX_PREALLOC: u64 = 1 << 16;
+
+/// How deep arrays may nest inside arrays. The reader recurses once per level.
+const MAX_ARRAY_DEPTH: u32 = 16;
+
+/// Dimensions a tensor may have. ggml itself stops at 4.
+const MAX_DIMS: u32 = 8;
+
+/// Read a count or length: 32 bits in GGUF v1, 64 bits since.
+pub(super) fn read_len<R: Read>(r: &mut R, version: u32) -> Result<u64> {
+    if version == 1 {
+        read_u32(r).map(u64::from)
+    } else {
+        read_u64(r)
+    }
+}
+
+pub(super) fn read_string<R: Read>(r: &mut R, version: u32) -> Result<String> {
+    let len = read_len(r, version)?;
+    let mut buf = Vec::with_capacity(len.min(MAX_PREALLOC) as usize);
+    let read = r
+        .take(len)
+        .read_to_end(&mut buf)
+        .map_err(|e| Error::ModelError {
+            reason: format!("IO error: {e}"),
+        })?;
+    if read as u64 != len {
+        return Err(Error::ModelError {
+            reason: format!("a string of {len} bytes runs past the end of the file"),
+        });
+    }
     String::from_utf8(buf).map_err(|e| Error::ModelError {
         reason: format!("invalid UTF-8: {e}"),
     })
 }
 
 pub(super) fn read_value<R: Read>(r: &mut R, vt: GgufValueType, version: u32) -> Result<GgufValue> {
+    read_value_at(r, vt, version, 0)
+}
+
+fn read_value_at<R: Read>(
+    r: &mut R,
+    vt: GgufValueType,
+    version: u32,
+    depth: u32,
+) -> Result<GgufValue> {
     match vt {
         GgufValueType::Uint8 => Ok(GgufValue::Uint8(read_u8(r)?)),
         GgufValueType::Int8 => Ok(GgufValue::Int8(read_u8(r)? as i8)),
@@ -108,10 +145,15 @@ pub(super) fn read_value<R: Read>(r: &mut R, vt: GgufValueType, version: u32) ->
                 GgufValueType::from_u32(elem_type).ok_or_else(|| Error::ModelError {
                     reason: format!("invalid array element type: {elem_type}"),
                 })?;
-            let len = read_u64(r)? as usize;
-            let mut arr = Vec::with_capacity(len);
+            if depth >= MAX_ARRAY_DEPTH {
+                return Err(Error::ModelError {
+                    reason: format!("arrays nest deeper than {MAX_ARRAY_DEPTH} levels"),
+                });
+            }
+            let len = read_len(r, version)?;
+            let mut arr = Vec::with_capacity(len.min(MAX_PREALLOC) as usize);
             for _ in 0..len {
-                arr.push(read_value(r, elem_type, version)?);
+                arr.push(read_value_at(r, elem_type, version, depth + 1)?);
             }
             Ok(GgufValue::Array(arr))
         }
@@ -135,9 +177,14 @@ pub(super) fn read_tensor_info<R: Read>(r: &mut R, version: u32) -> Result<GgufT
     let name = read_string(r, version)?;
     let n_dims = read_u32(r)?;
 
+    if n_dims > MAX_DIMS {
+        return Err(Error::ModelError {
+            reason: format!("tensor '{name}' has {n_dims} dimensions, more than {MAX_DIMS}"),
+        });
+    }
     let mut shape = Vec::with_capacity(n_dims as usize);
     for _ in 0..n_dims {
-        shape.push(read_u64(r)? as usize);
+        shape.push(read_len(r, version)? as usize);
     }
 
     let ggml_type_raw = read_u32(r)?;
@@ -147,13 +194,22 @@ pub(super) fn read_tensor_info<R: Read>(r: &mut R, version: u32) -> Result<GgufT
 
     let offset = read_u64(r)?;
 
-    Ok(GgufTensorInfo {
+    let info = GgufTensorInfo {
         name,
         n_dims,
         shape,
         ggml_type,
         offset,
-    })
+    };
+    if info.checked_size_bytes().is_none() {
+        return Err(Error::ModelError {
+            reason: format!(
+                "tensor '{}' has an impossible shape {:?}",
+                info.name, info.shape
+            ),
+        });
+    }
+    Ok(info)
 }
 
 // ── Alignment helper ───────────────────────────────────────────────

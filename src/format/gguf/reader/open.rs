@@ -2,8 +2,8 @@
 
 use super::super::GgufTensorInfo;
 use super::super::io::{
-    GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, align_offset, read_kv_pair, read_tensor_info, read_u32,
-    read_u64,
+    GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, align_offset, read_kv_pair, read_len, read_tensor_info,
+    read_u32,
 };
 use super::super::metadata::GgufMetadata;
 use crate::error::{Error, Result};
@@ -89,8 +89,8 @@ impl Gguf {
             });
         }
 
-        let tensor_count = read_u64(reader)?;
-        let kv_count = read_u64(reader)?;
+        let tensor_count = read_len(reader, version)?;
+        let kv_count = read_len(reader, version)?;
 
         let mut metadata = GgufMetadata::default();
         for _ in 0..kv_count {
@@ -102,8 +102,13 @@ impl Gguf {
             .get_u32("general.alignment")
             .map(|v| v as usize)
             .unwrap_or(GGUF_DEFAULT_ALIGNMENT);
+        if !alignment.is_power_of_two() {
+            return Err(Error::ModelError {
+                reason: format!("general.alignment is {alignment}, not a power of two"),
+            });
+        }
 
-        let mut tensors = HashMap::with_capacity(tensor_count as usize);
+        let mut tensors = HashMap::new();
         for _ in 0..tensor_count {
             let info = read_tensor_info(reader, version)?;
             tensors.insert(info.name.clone(), info);
@@ -230,6 +235,10 @@ impl Gguf {
                 Ok(Cow::Borrowed(&buf[range]))
             }
             GgufStorage::File(file) => {
+                let len = file.metadata().map_err(|e| Error::ModelError {
+                    reason: format!("IO error: {e}"),
+                })?;
+                in_range(usize::try_from(len.len()).unwrap_or(usize::MAX), "file")?;
                 let mut buf = vec![0u8; size];
                 file.seek(SeekFrom::Start(abs_offset))
                     .map_err(|e| Error::ModelError {
@@ -251,7 +260,8 @@ impl Gguf {
     pub fn release_tensor(&self, name: &str) {
         #[cfg(all(unix, not(target_arch = "wasm32")))]
         if let (GgufStorage::Mmap(mmap), Some(info)) = (&self.storage, self.tensors.get(name)) {
-            let Ok(start) = usize::try_from(self.data_offset + info.offset) else {
+            let start = self.data_offset.checked_add(info.offset);
+            let Some(start) = start.and_then(|start| usize::try_from(start).ok()) else {
                 return;
             };
             let len = info.size_bytes();
@@ -288,10 +298,22 @@ impl Gguf {
             })?
             .clone();
 
-        let abs_offset = self.data_offset + info.offset;
+        let abs_offset = self.absolute_offset(&info)?;
         let size = info.size_bytes();
 
         self.read_slice(abs_offset, size, name)
+    }
+
+    /// Where a tensor's data begins in the file.
+    pub(super) fn absolute_offset(&self, info: &GgufTensorInfo) -> Result<u64> {
+        self.data_offset
+            .checked_add(info.offset)
+            .ok_or_else(|| Error::ModelError {
+                reason: format!(
+                    "tensor '{}' has an impossible offset {}",
+                    info.name, info.offset
+                ),
+            })
     }
 }
 
@@ -373,6 +395,99 @@ pub(super) mod tests {
         file.write_all(&buf).unwrap();
         file.flush().unwrap();
         file
+    }
+
+    /// Open an image and load every tensor in it, every way there is.
+    fn load_everything(bytes: Vec<u8>) -> crate::error::Result<()> {
+        let device = numr::runtime::cpu::CpuDevice::new();
+        let mut gguf = Gguf::from_bytes(bytes)?;
+        let names: Vec<String> = gguf.tensor_names().map(str::to_owned).collect();
+        for name in names {
+            type Cpu = numr::runtime::cpu::CpuRuntime;
+            let loaded = [
+                gguf.load_tensor_f32::<Cpu>(&name, &device).map(|_| ()),
+                gguf.load_tensor_f32_streaming::<Cpu>(&name, &device)
+                    .map(|_| ()),
+                gguf.load_tensor_quantized::<Cpu>(&name, &device)
+                    .map(|_| ()),
+            ];
+            // One reader refusing a type the other takes is not a fault.
+            if let [Err(e), _, Err(_)] = loaded {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whatever a damaged file claims, reading it ends in a value or an error:
+    /// no panic, and no allocation sized by a number nobody checked.
+    #[test]
+    fn a_damaged_file_never_panics() {
+        let good = create_test_gguf_bytes();
+        load_everything(good.clone()).unwrap();
+        for at in 0..good.len() {
+            for value in [0x00, 0x01, 0x07, 0x09, 0x7f, 0x80, 0xff] {
+                let mut bad = good.clone();
+                bad[at] = value;
+                let _ = load_everything(bad.clone());
+                // The same with a whole 8-byte field gone wild.
+                let end = (at + 8).min(bad.len());
+                bad[at..end].fill(value);
+                let _ = load_everything(bad);
+            }
+            let _ = load_everything(good[..at].to_vec());
+        }
+    }
+
+    #[test]
+    fn arrays_nested_without_end_are_refused() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        write_str(&mut buf, "deep");
+        buf.extend_from_slice(&(GgufValueType::Array as u32).to_le_bytes());
+        for _ in 0..1_000_000 {
+            buf.extend_from_slice(&(GgufValueType::Array as u32).to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+        }
+        let e = Gguf::from_bytes(buf).err().unwrap().to_string();
+        assert!(e.contains("nest"), "{e}");
+    }
+
+    /// GGUF v1 stores counts, lengths and dimensions in 32 bits.
+    #[test]
+    fn version_1_reads_32_bit_lengths() {
+        fn str32(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // tensors
+        buf.extend_from_slice(&1u32.to_le_bytes()); // key-value pairs
+        str32(&mut buf, "general.architecture");
+        buf.extend_from_slice(&(GgufValueType::String as u32).to_le_bytes());
+        str32(&mut buf, "old");
+        str32(&mut buf, "w");
+        buf.extend_from_slice(&1u32.to_le_bytes()); // n_dims
+        buf.extend_from_slice(&2u32.to_le_bytes()); // dim[0]
+        buf.extend_from_slice(&(GgmlType::F32 as u32).to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // offset
+        buf.resize(buf.len().div_ceil(32) * 32, 0);
+        for f in [1.5f32, -2.5] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+
+        let mut gguf = Gguf::from_bytes(buf).unwrap();
+        assert_eq!(gguf.metadata().architecture(), Some("old"));
+        let device = numr::runtime::cpu::CpuDevice::new();
+        let w = gguf
+            .load_tensor_f32::<numr::runtime::cpu::CpuRuntime>("w", &device)
+            .unwrap();
+        assert_eq!(w.to_vec::<f32>(), [1.5, -2.5]);
     }
 
     #[test]

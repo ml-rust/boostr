@@ -21,4 +21,17 @@ impl GgufTensorInfo {
         let bb = self.ggml_type.block_bytes();
         numel.div_ceil(bs) * bb
     }
+
+    /// [`Self::size_bytes`], or `None` when neither it nor the size of the
+    /// tensor decoded to `f32` fits in memory at all.
+    pub(super) fn checked_size_bytes(&self) -> Option<usize> {
+        let numel = self
+            .shape
+            .iter()
+            .try_fold(1usize, |numel, &dim| numel.checked_mul(dim))?;
+        numel.checked_mul(size_of::<f32>())?;
+        numel
+            .div_ceil(self.ggml_type.block_size())
+            .checked_mul(self.ggml_type.block_bytes())
+    }
 }

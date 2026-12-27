@@ -9,10 +9,25 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-27
+
+### Added
+
+- Distributed trainers and fused optimizers now provide ordered step methods that synchronize gradients across ranks in a caller-chosen deterministic order.
+
+### Changed
+
+- Runtime dependencies now require numr 2.1 and updated patch releases.
+- Release automation actions are updated to newer versions.
+
 ### Fixed
 
-- SafeTensors files with `I16`, `U16` or `U64` tensors now load, and tensors of those types can be saved.
-- PyTorch `.pt` files with bool tensors now load.
+- SafeTensors files with signed 16-bit, unsigned 16-bit, and unsigned 64-bit integer tensors now load and save properly.
+- PyTorch checkpoints with boolean tensors now load properly.
+- Sharded distributed optimizers now preserve caller parameter order and reduce gradients deterministically across ranks.
+- Pipeline communication now exchanges fixed-size tensor metadata headers and spaces message tags so micro-batches and stages do not collide.
+- Interleaved pipeline scheduling now tags wraparound stage transfers consistently on both sender and receiver ranks.
+- Pipeline backward passes now propagate gradients through the loss function and track input gradients on non-first stages.
 
 ## [0.16.0] - 2026-12-27
 

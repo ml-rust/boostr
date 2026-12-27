@@ -117,6 +117,20 @@ pub(super) fn build_tensor_from_bytes<R: Runtime<DType = DType>>(
                 .collect();
             Ok(Tensor::<R>::from_slice(&data, shape, device)?)
         }
+        DType::I16 => {
+            let data: Vec<i16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
+                .collect();
+            Ok(Tensor::<R>::from_slice(&data, shape, device)?)
+        }
+        DType::I8 => {
+            let data: Vec<i8> = bytes.iter().map(|&b| b as i8).collect();
+            Ok(Tensor::<R>::from_slice(&data, shape, device)?)
+        }
+        DType::U8 => Ok(Tensor::<R>::from_slice(bytes, shape, device)?),
         DType::I64 => {
             let data: Vec<i64> = bytes
                 .as_chunks::<8>()

@@ -59,21 +59,64 @@ pub(super) fn read_u64(cur: &mut Cursor<&[u8]>) -> Result<u64> {
     Ok(u64::from_le_bytes(b))
 }
 
-pub(super) fn read_signed_long(cur: &mut Cursor<&[u8]>, len: usize) -> Result<i64> {
-    if len == 0 {
-        return Ok(0);
+/// A pickled integer of `len` little-endian bytes. One too large for `i64`, such
+/// as an unsigned 64-bit seed, is kept as an opaque value.
+pub(super) fn read_signed_long(cur: &mut Cursor<&[u8]>, len: usize) -> Result<PValue> {
+    let buf = read_bytes(cur, len)?;
+    let negative = buf.last().is_some_and(|b| b & 0x80 != 0);
+    let mut full = [if negative { 0xff } else { 0x00 }; 8];
+    let Some(low) = full.get_mut(..len) else {
+        return Ok(PValue::Opaque("builtins".into(), "int".into()));
+    };
+    low.copy_from_slice(&buf);
+    Ok(PValue::Int(i64::from_le_bytes(full)))
+}
+
+/// Everything pushed since the last MARK.
+pub(super) fn pop_to_mark(
+    stack: &mut Vec<PValue>,
+    marks: &mut Vec<usize>,
+    op: &str,
+) -> Result<Vec<PValue>> {
+    match marks.pop() {
+        Some(mark) if mark <= stack.len() => Ok(stack.split_off(mark)),
+        _ => Err(Error::ModelError {
+            reason: format!("{op} opcode without MARK"),
+        }),
     }
-    if len > 8 {
-        return Err(Error::ModelError {
-            reason: format!("LONG with {len} bytes exceeds i64"),
-        });
+}
+
+/// Add `pairs` to the dict on top of the stack. An object the reader does not
+/// run ignores them.
+pub(super) fn set_items(
+    stack: &[PValue],
+    pairs: impl Iterator<Item = (PValue, PValue)>,
+) -> Result<()> {
+    match stack.last() {
+        Some(PValue::Dict(entries)) => entries.borrow_mut().extend(pairs),
+        Some(PValue::Opaque(..)) => {}
+        _ => {
+            return Err(Error::ModelError {
+                reason: "SETITEMS target is not a dict".into(),
+            });
+        }
     }
-    let mut buf = vec![0u8; len];
-    read_exact(cur, &mut buf)?;
-    let sign_extend = if buf[len - 1] & 0x80 != 0 { 0xff } else { 0x00 };
-    let mut full = [sign_extend; 8];
-    full[..len].copy_from_slice(&buf);
-    Ok(i64::from_le_bytes(full))
+    Ok(())
+}
+
+/// Add `items` to the list on top of the stack. An object the reader does not
+/// run ignores them.
+pub(super) fn append(stack: &[PValue], items: Vec<PValue>) -> Result<()> {
+    match stack.last() {
+        Some(PValue::List(list)) => list.borrow_mut().extend(items),
+        Some(PValue::Opaque(..)) => {}
+        _ => {
+            return Err(Error::ModelError {
+                reason: "APPENDS target is not a list".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn read_line(cur: &mut Cursor<&[u8]>) -> Result<String> {

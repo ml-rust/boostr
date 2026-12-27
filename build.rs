@@ -768,7 +768,9 @@ fn find_nvcc() -> Option<String> {
     use std::process::Command;
 
     if let Ok(cuda_path) = env::var("CUDA_PATH") {
-        let nvcc = PathBuf::from(&cuda_path).join("bin").join("nvcc");
+        let nvcc = PathBuf::from(&cuda_path)
+            .join("bin")
+            .join(format!("nvcc{}", env::consts::EXE_SUFFIX));
         if nvcc.exists() {
             return Some(nvcc.to_string_lossy().to_string());
         }

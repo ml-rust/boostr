@@ -77,7 +77,7 @@ blake3 = "1.8"
 splintr = "0.22"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # PEFT `rank_pattern` / `alpha_pattern` keys are regexes.
-regexr = { version = "0.6", default-features = false }
+regexr = { version = "0.7", default-features = false }
 
 [dev-dependencies]
 # Tests compare property order, so they need serde_json to keep insertion order.

@@ -211,7 +211,7 @@ dependencies = [
  "numr",
  "rand 0.10.5",
  "rayon",
- "regexr",
+ "regexr 0.7.0",
  "rustls",
  "serde",
  "serde-saphyr",
@@ -1241,6 +1241,8 @@ dependencies = [
 [[package]]
 name = "nexar"
 version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a5b87f2334dfc6dbbbc8ba10bc259ff330120e743ba41f5c2aa93f63435f6ea"
 dependencies = [
  "bytes",
  "crossbeam-queue",
@@ -1321,6 +1323,8 @@ dependencies = [
 [[package]]
 name = "numr"
 version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4fb64001b6e3e989475eacf2b15246d20f2d29ba55a3d1b44d5a0e1cbd65be6"
 dependencies = [
  "bytemuck",
  "cudarc",
@@ -1885,6 +1889,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "regexr"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4d1f07e7081208a8072a2e7419cb487582651256e361c653b754609018ba739"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+]
+
+[[package]]
 name = "rend"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2266,7 +2280,7 @@ dependencies = [
  "lru",
  "memchr",
  "rayon",
- "regexr",
+ "regexr 0.6.2",
  "rustc-hash 2.1.5",
  "serde",
  "serde_json",

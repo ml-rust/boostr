@@ -131,6 +131,11 @@ pub(super) fn build_tensor_from_bytes<R: Runtime<DType = DType>>(
             Ok(Tensor::<R>::from_slice(&data, shape, device)?)
         }
         DType::U8 => Ok(Tensor::<R>::from_slice(bytes, shape, device)?),
+        // One byte per element, like the storage.
+        DType::Bool => {
+            let storage = numr::tensor::Storage::<R>::from_bytes(bytes, dtype, device)?;
+            Ok(Tensor::<R>::from_storage_contiguous(storage, shape))
+        }
         DType::I64 => {
             let data: Vec<i64> = bytes
                 .as_chunks::<8>()
@@ -147,5 +152,23 @@ pub(super) fn build_tensor_from_bytes<R: Runtime<DType = DType>>(
                 path.display()
             ),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::cpu_setup;
+    use numr::runtime::cpu::CpuRuntime;
+
+    #[test]
+    fn bool_storage_loads_one_byte_per_element() {
+        let (_, device) = cpu_setup();
+        let path = Path::new("mask.pt");
+        let t: Tensor<CpuRuntime> =
+            build_tensor_from_bytes(path, "mask", DType::Bool, &[2, 2], &[1, 0, 0, 1], &device)
+                .unwrap();
+        assert_eq!((t.dtype(), t.shape()), (DType::Bool, &[2, 2][..]));
+        assert_eq!(t.to_vec::<u8>(), [1, 0, 0, 1]);
     }
 }

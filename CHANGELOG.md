@@ -12,6 +12,7 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - SafeTensors files with `I16`, `U16` or `U64` tensors now load, and tensors of those types can be saved.
+- PyTorch `.pt` files with bool tensors now load.
 
 ## [0.16.0] - 2026-12-27
 

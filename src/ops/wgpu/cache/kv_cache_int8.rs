@@ -4,6 +4,7 @@
 
 use super::kv_cache_quant::{QuantParams, create_params_buf, dispatch, validate_f32};
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_elements, check_no_offset};
 use numr::dtype::DType;
 use numr::runtime::wgpu::{WgpuClient, WgpuRuntime, get_buffer};
 use numr::tensor::Tensor;
@@ -17,6 +18,8 @@ pub(super) fn quantize_kv_int8_impl(
     num_tokens: usize,
     head_dim: usize,
 ) -> Result<(Tensor<WgpuRuntime>, Tensor<WgpuRuntime>)> {
+    check_elements(input, "input", &[num_tokens, head_dim])?;
+    check_no_offset(input, "input")?;
     validate_f32(input, "quantize_kv_int8")?;
 
     let quantized =
@@ -62,6 +65,10 @@ pub(super) fn dequantize_kv_int8_impl(
     num_tokens: usize,
     head_dim: usize,
 ) -> Result<Tensor<WgpuRuntime>> {
+    check_elements(quantized, "quantized", &[num_tokens, head_dim])?;
+    check_no_offset(quantized, "quantized")?;
+    check_elements(scales, "scales", &[num_tokens])?;
+    check_no_offset(scales, "scales")?;
     validate_f32(quantized, "dequantize_kv_int8")?;
     validate_f32(scales, "dequantize_kv_int8")?;
 

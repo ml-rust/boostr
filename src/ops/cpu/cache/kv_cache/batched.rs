@@ -7,6 +7,7 @@
 //! against, not a hot path.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::check_kv_update;
 use crate::ops::traits::KvCacheOps;
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
 use numr::tensor::Tensor;
@@ -55,13 +56,6 @@ pub(super) fn kv_cache_update_batched(
             ),
         });
     }
-    let new_len = new_shape[2];
-    if position + new_len > max_seq_len {
-        return Err(Error::InvalidArgument {
-            arg: "position",
-            reason: format!("position {position} + new_len {new_len} > max_seq_len {max_seq_len}"),
-        });
-    }
 
     for layer in 0..num_layers {
         if k_caches[layer].shape() != cache_shape.as_slice()
@@ -89,6 +83,14 @@ pub(super) fn kv_cache_update_batched(
             });
         }
 
+        check_kv_update(
+            [k_caches[layer], v_caches[layer]],
+            [new_ks[layer], new_vs[layer]],
+            position,
+        )?;
+    }
+
+    for layer in 0..num_layers {
         client.kv_cache_update(
             k_caches[layer],
             v_caches[layer],

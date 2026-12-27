@@ -1,6 +1,7 @@
 //! CPU SGD fused kernel implementations (f32, f64, and widened BF16/F16).
 
 use crate::error::Result;
+use crate::ops::impl_generic::operands::host_vec;
 use numr::runtime::cpu::CpuRuntime;
 use numr::tensor::Tensor;
 
@@ -88,10 +89,10 @@ pub(super) fn fused_sgd_f32(
     nesterov: bool,
 ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
     let n: usize = param.shape().iter().product();
-    let p = param.to_vec::<f32>();
-    let g = grad.to_vec::<f32>();
+    let p = host_vec::<f32, _>(param)?;
+    let g = host_vec::<f32, _>(grad)?;
     let has_buf = momentum_buf.is_some();
-    let buf_data = momentum_buf.map(|b| b.to_vec::<f32>());
+    let buf_data = momentum_buf.map(host_vec::<f32, _>).transpose()?;
 
     let mut new_p = vec![0.0f32; n];
     let mut new_buf = vec![0.0f32; n];
@@ -147,10 +148,10 @@ pub(super) fn fused_sgd_f64(
     nesterov: bool,
 ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
     let n: usize = param.shape().iter().product();
-    let p = param.to_vec::<f64>();
-    let g = grad.to_vec::<f64>();
+    let p = host_vec::<f64, _>(param)?;
+    let g = host_vec::<f64, _>(grad)?;
     let has_buf = momentum_buf.is_some();
-    let buf_data = momentum_buf.map(|b| b.to_vec::<f64>());
+    let buf_data = momentum_buf.map(host_vec::<f64, _>).transpose()?;
 
     let mut new_p = vec![0.0f64; n];
     let mut new_buf = vec![0.0f64; n];

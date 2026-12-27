@@ -6,6 +6,7 @@
 
 use crate::error::{Error, Result};
 use crate::ops::cuda::kernels::{self, KV_CACHE_UPDATE_MODULE};
+use crate::ops::impl_generic::operands::{check_kv_update, check_packed};
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::safe::LaunchConfig;
 use numr::dtype::DType;
@@ -118,6 +119,9 @@ pub(super) fn kv_cache_update_batched(
             new_ks[layer],
             new_vs[layer],
         );
+        check_kv_update([kc, vc], [nk, nv], position)?;
+        check_packed(nk, "new_ks")?;
+        check_packed(nv, "new_vs")?;
         if kc.shape() != cache_shape.as_slice() || vc.shape() != cache_shape.as_slice() {
             return Err(Error::InvalidArgument {
                 arg: "k_caches",

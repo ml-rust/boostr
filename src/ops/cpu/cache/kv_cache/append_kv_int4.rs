@@ -4,6 +4,7 @@
 //! `kv_cache.rs`'s unquantized update paths.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::host_vec;
 use crate::ops::traits::Int4GroupSize;
 use numr::dtype::DType;
 use numr::runtime::cpu::CpuRuntime;
@@ -12,14 +13,12 @@ use numr::tensor::Tensor;
 /// Read a float tensor of any dtype into an f32 buffer.
 fn read_f32(t: &Tensor<CpuRuntime>, arg: &'static str) -> Result<Vec<f32>> {
     match t.dtype() {
-        DType::F32 => Ok(t.to_vec::<f32>()),
-        DType::F16 => Ok(t
-            .to_vec::<half::f16>()
+        DType::F32 => Ok(host_vec::<f32, _>(t)?),
+        DType::F16 => Ok(host_vec::<half::f16, _>(t)?
             .into_iter()
             .map(|v| v.to_f32())
             .collect()),
-        DType::BF16 => Ok(t
-            .to_vec::<half::bf16>()
+        DType::BF16 => Ok(host_vec::<half::bf16, _>(t)?
             .into_iter()
             .map(|v| v.to_f32())
             .collect()),

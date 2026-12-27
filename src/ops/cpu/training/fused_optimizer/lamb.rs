@@ -1,6 +1,7 @@
 //! CPU LAMB fused kernel implementations (f32, f64, and widened BF16/F16).
 
 use crate::error::Result;
+use crate::ops::impl_generic::operands::host_vec;
 use numr::runtime::cpu::CpuRuntime;
 use numr::tensor::Tensor;
 
@@ -84,10 +85,10 @@ pub(super) fn fused_lamb_f32(
     bias_corr2: f64,
 ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
     let n: usize = param.shape().iter().product();
-    let p = param.to_vec::<f32>();
-    let g = grad.to_vec::<f32>();
-    let m_data = m.to_vec::<f32>();
-    let v_data = v.to_vec::<f32>();
+    let p = host_vec::<f32, _>(param)?;
+    let g = host_vec::<f32, _>(grad)?;
+    let m_data = host_vec::<f32, _>(m)?;
+    let v_data = host_vec::<f32, _>(v)?;
 
     let mut new_m = vec![0.0f32; n];
     let mut new_v = vec![0.0f32; n];
@@ -140,10 +141,10 @@ pub(super) fn fused_lamb_f64(
     bias_corr2: f64,
 ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
     let n: usize = param.shape().iter().product();
-    let p = param.to_vec::<f64>();
-    let g = grad.to_vec::<f64>();
-    let m_data = m.to_vec::<f64>();
-    let v_data = v.to_vec::<f64>();
+    let p = host_vec::<f64, _>(param)?;
+    let g = host_vec::<f64, _>(grad)?;
+    let m_data = host_vec::<f64, _>(m)?;
+    let v_data = host_vec::<f64, _>(v)?;
 
     let mut new_m = vec![0.0f64; n];
     let mut new_v = vec![0.0f64; n];

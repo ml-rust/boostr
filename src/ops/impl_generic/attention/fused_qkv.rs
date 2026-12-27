@@ -4,6 +4,7 @@
 //! All backends can delegate to these functions.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_rank, check_shape, element_count};
 use numr::ops::{BinaryOps, MatmulOps, ReduceOps, ShapeOps};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
@@ -39,9 +40,7 @@ where
     let seq_len = input_shape[1];
     let hidden_dim = input_shape[2];
 
-    let hq = num_heads * head_dim;
-    let hkv = num_kv_heads * head_dim;
-    let total_proj = hq + 2 * hkv;
+    let (hq, hkv, total_proj) = projection_widths(num_heads, num_kv_heads, head_dim)?;
 
     let weight_shape = weight.shape();
     if weight_shape != [total_proj, hidden_dim] {
@@ -126,8 +125,10 @@ where
     let seq_len = attn_shape[1];
     let proj_dim = attn_shape[2];
 
-    let weight_shape = weight.shape();
-    let hidden_dim = weight_shape[0];
+    check_rank(weight, "weight", 2)?;
+    let hidden_dim = weight.shape()[0];
+    check_shape(weight, "weight", &[hidden_dim, proj_dim])?;
+    check_shape(residual, "residual", &[batch_size, seq_len, hidden_dim])?;
 
     // attn_2d: [B*S, Hq*D]
     let attn_2d = attn_out.reshape(&[batch_size * seq_len, proj_dim])?;
@@ -173,13 +174,17 @@ where
     R: Runtime,
     C: RuntimeClient<R> + MatmulOps<R> + BinaryOps<R> + ShapeOps<R> + ReduceOps<R>,
 {
+    check_rank(input, "input", 3)?;
     let input_shape = input.shape();
     let batch_size = input_shape[0];
     let seq_len = input_shape[1];
     let hidden_dim = input_shape[2];
 
-    let hq = num_heads * head_dim;
-    let hkv = num_kv_heads * head_dim;
+    let (hq, hkv, total_proj) = projection_widths(num_heads, num_kv_heads, head_dim)?;
+    check_shape(weight, "weight", &[total_proj, hidden_dim])?;
+    check_shape(dq, "dq", &[batch_size, num_heads, seq_len, head_dim])?;
+    check_shape(dk, "dk", &[batch_size, num_kv_heads, seq_len, head_dim])?;
+    check_shape(dv, "dv", &[batch_size, num_kv_heads, seq_len, head_dim])?;
 
     // Transpose dQ/dK/dV from [B, heads, S, D] to [B, S, heads, D] then flatten
     let dq_flat = dq
@@ -239,6 +244,8 @@ where
     R: Runtime,
     C: RuntimeClient<R> + MatmulOps<R> + BinaryOps<R> + ReduceOps<R>,
 {
+    check_rank(d_output, "d_output", 3)?;
+    check_rank(attn_out, "attn_out", 3)?;
     let d_shape = d_output.shape();
     let batch_size = d_shape[0];
     let seq_len = d_shape[1];
@@ -246,6 +253,8 @@ where
 
     let attn_shape = attn_out.shape();
     let proj_dim = attn_shape[2];
+    check_shape(attn_out, "attn_out", &[batch_size, seq_len, proj_dim])?;
+    check_shape(weight, "weight", &[hidden_dim, proj_dim])?;
 
     // d_residual = d_output (identity branch of residual addition)
     let d_residual = d_output.clone();
@@ -273,6 +282,24 @@ where
     };
 
     Ok((d_attn_out, d_weight, d_bias, d_residual))
+}
+
+/// Widths of the query part, of the key and value parts, and of all three.
+fn projection_widths(
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> Result<(usize, usize, usize)> {
+    let hq = element_count("num_heads", &[num_heads, head_dim])?;
+    let hkv = element_count("num_kv_heads", &[num_kv_heads, head_dim])?;
+    let total = hkv
+        .checked_mul(2)
+        .and_then(|both| both.checked_add(hq))
+        .ok_or_else(|| Error::InvalidArgument {
+            arg: "head_dim",
+            reason: format!("widths {hq} and 2 * {hkv} are too large to add"),
+        })?;
+    Ok((hq, hkv, total))
 }
 
 #[cfg(test)]

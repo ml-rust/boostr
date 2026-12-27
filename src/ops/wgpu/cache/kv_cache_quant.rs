@@ -4,6 +4,7 @@
 //! Quantized values stored as F32 (WebGPU has no native INT8/FP8).
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_elements, check_no_offset};
 use crate::ops::traits::{Int4GroupSize, KvCacheQuantOps};
 use numr::dtype::DType;
 use numr::runtime::wgpu::{WgpuClient, WgpuRuntime, get_buffer};
@@ -92,6 +93,8 @@ impl KvCacheQuantOps<WgpuRuntime> for WgpuClient {
         num_tokens: usize,
         head_dim: usize,
     ) -> Result<(Tensor<WgpuRuntime>, Tensor<WgpuRuntime>)> {
+        check_elements(input, "input", &[num_tokens, head_dim])?;
+        check_no_offset(input, "input")?;
         validate_f32(input, "quantize_kv_fp8_per_token")?;
 
         let quantized =
@@ -138,6 +141,8 @@ impl KvCacheQuantOps<WgpuRuntime> for WgpuClient {
         seq_len: usize,
         head_dim: usize,
     ) -> Result<(Tensor<WgpuRuntime>, Tensor<WgpuRuntime>)> {
+        check_elements(input, "input", &[num_heads, seq_len, head_dim])?;
+        check_no_offset(input, "input")?;
         validate_f32(input, "quantize_kv_fp8_per_head")?;
 
         // The FP8 shader reduces over a per-unit contiguous span sized by
@@ -195,6 +200,10 @@ impl KvCacheQuantOps<WgpuRuntime> for WgpuClient {
         head_dim: usize,
         output_dtype: DType,
     ) -> Result<Tensor<WgpuRuntime>> {
+        check_elements(quantized, "quantized", &[num_tokens, head_dim])?;
+        check_no_offset(quantized, "quantized")?;
+        check_elements(scales, "scales", &[num_tokens])?;
+        check_no_offset(scales, "scales")?;
         validate_f32(quantized, "dequantize_kv_fp8_per_token")?;
         validate_f32(scales, "dequantize_kv_fp8_per_token")?;
         if output_dtype != DType::F32 {

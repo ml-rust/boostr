@@ -1,5 +1,6 @@
 //! SSD chunk scan kernel
 
+use super::shapes::check_chunk_scan;
 use crate::error::{Error, Result};
 use numr::dtype::DType;
 use numr::ops::{
@@ -42,6 +43,7 @@ where
     // c: [batch, seqlen, ngroups, dstate]
     // dA_cumsum: [batch, nheads, nchunks, chunk_size]
     // d: optional [nheads]
+    check_chunk_scan(x, states, c, dA_cumsum)?;
     let x_shape = x.shape();
     let s_shape = states.shape();
     let c_shape = c.shape();

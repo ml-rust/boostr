@@ -11,6 +11,7 @@
 
 use super::flash_standard::{StandardAttentionClient, StandardAttnConfig, standard_attention_bwd};
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_paged_cache, check_rank, read_block_table};
 use numr::dtype::DType;
 use numr::ops::{IndexingOps, ScatterReduceOp};
 use numr::runtime::Runtime;
@@ -83,18 +84,28 @@ where
     R: Runtime<DType = DType>,
     C: StandardAttentionClient<R> + IndexingOps<R>,
 {
+    check_rank(q, "q", 4)?;
     let batch_size = q.shape()[0];
-    let max_num_blocks = kv.block_table.shape()[1];
     let d = cfg.head_dim;
     let nkv = cfg.num_kv_heads;
     let sk = cfg.seq_len_k;
     let device = q.device();
 
-    let pool_rows: usize = kv.k_blocks.shape().iter().product::<usize>() / d;
     let n = batch_size * nkv * sk;
 
     // Build the gather/scatter row-index map from the (small) block table.
-    let bt = kv.block_table.to_vec::<i32>();
+    for blocks in [kv.k_blocks, kv.v_blocks] {
+        check_paged_cache(blocks, nkv, d, cfg.block_size)?;
+    }
+    let pool_rows: usize = kv.k_blocks.shape()[..3].iter().product();
+    let bt = read_block_table(
+        kv.block_table,
+        batch_size,
+        sk,
+        cfg.block_size,
+        kv.k_blocks.shape()[0].min(kv.v_blocks.shape()[0]),
+    )?;
+    let max_num_blocks = kv.block_table.shape()[1];
     let rows = paged_kv_row_indices(&bt, batch_size, nkv, sk, cfg.block_size, max_num_blocks);
     let idx = Tensor::<R>::from_slice(&rows, &[n], device)?;
 

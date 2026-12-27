@@ -82,6 +82,8 @@ where
         expect_shape(ds, "d_state_final", &state_shape)?;
     }
 
+    // As in the forward pass, a chunk longer than the sequence only adds padding.
+    let chunk_size = chunk_size.min(seq);
     let x = chunk_inputs(client, q, k, v, g, beta, segment_ids, dims, chunk_size)?;
     let (n, n_chunks, padded) = (x.n, x.n_chunks, x.padded);
     // Padded tokens get a zero output gradient.

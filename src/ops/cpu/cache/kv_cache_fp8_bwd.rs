@@ -6,6 +6,7 @@
 //! F32 only. Any other dtype is refused rather than mis-computed.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::host_vec;
 use numr::dtype::DType;
 use numr::dtype::fp8::fp8_e4m3_to_f32;
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -59,8 +60,8 @@ pub(super) fn kv_fp8_bwd_per_tensor_impl(
         });
     }
 
-    let go = grad_output.to_vec::<f32>();
-    let codes = kv_fp8.to_vec::<u8>();
+    let go = host_vec::<f32, _>(grad_output)?;
+    let codes = host_vec::<u8, _>(kv_fp8)?;
     let inv_scale_sq = 1.0f32 / (scale * scale);
 
     let mut grad_scale_acc = 0.0f32;
@@ -128,9 +129,9 @@ pub(super) fn kv_fp8_bwd_per_token_impl(
         });
     }
 
-    let go = grad_output.to_vec::<f32>();
-    let codes = kv_fp8.to_vec::<u8>();
-    let scale_vals = scales.to_vec::<f32>();
+    let go = host_vec::<f32, _>(grad_output)?;
+    let codes = host_vec::<u8, _>(kv_fp8)?;
+    let scale_vals = host_vec::<f32, _>(scales)?;
 
     let mut grad_scales_acc = vec![0.0f32; total_tokens];
     for (token_idx, gs) in grad_scales_acc.iter_mut().enumerate() {

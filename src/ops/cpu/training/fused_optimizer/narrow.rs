@@ -8,6 +8,7 @@
 //! allocate, cast, or compute on BF16/F16 tensors either.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::host_vec;
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 use numr::tensor::Tensor;
@@ -18,15 +19,16 @@ use numr::tensor::Tensor;
 /// paired with F32 moments reads correctly without the caller matching dtypes.
 pub(super) fn read_f32(t: &Tensor<CpuRuntime>, op: &str) -> Result<Vec<f32>> {
     match t.dtype() {
-        DType::F32 => Ok(t.to_vec::<f32>()),
-        DType::F64 => Ok(t.to_vec::<f64>().into_iter().map(|v| v as f32).collect()),
-        DType::F16 => Ok(t
-            .to_vec::<half::f16>()
+        DType::F32 => Ok(host_vec::<f32, _>(t)?),
+        DType::F64 => Ok(host_vec::<f64, _>(t)?
+            .into_iter()
+            .map(|v| v as f32)
+            .collect()),
+        DType::F16 => Ok(host_vec::<half::f16, _>(t)?
             .into_iter()
             .map(|v| v.to_f32())
             .collect()),
-        DType::BF16 => Ok(t
-            .to_vec::<half::bf16>()
+        DType::BF16 => Ok(host_vec::<half::bf16, _>(t)?
             .into_iter()
             .map(|v| v.to_f32())
             .collect()),

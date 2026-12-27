@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::ops::cuda::kernels::{self, SSD_STATE_PASSING_MODULE};
+use crate::ops::impl_generic::architecture::ssm_kernels::check_state_passing;
 use crate::ops::impl_generic::architecture::ssm_kernels::{
     ssd_chunk_cumsum_impl, ssd_chunk_scan_impl, ssd_chunk_state_impl,
 };
@@ -56,15 +57,9 @@ impl SsmKernelOps<CudaRuntime> for CudaClient {
         states: &Tensor<CudaRuntime>,
         dA_cumsum: &Tensor<CudaRuntime>,
     ) -> Result<Tensor<CudaRuntime>> {
+        check_state_passing(states, dA_cumsum)?;
         let s_shape = states.shape();
         let da_shape = dA_cumsum.shape();
-
-        if s_shape.len() != 5 {
-            return Err(Error::InvalidArgument {
-                arg: "states",
-                reason: format!("expected 5D, got {}D", s_shape.len()),
-            });
-        }
 
         let batch = s_shape[0];
         let nchunks = s_shape[1];

@@ -6,6 +6,7 @@
 //! `448/max_abs`.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::host_vec;
 use numr::dtype::DType;
 use numr::dtype::fp8::{f32_to_fp8_e4m3, fp8_e4m3_to_f32};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -17,7 +18,7 @@ pub(super) fn quantize_kv_fp8_per_tensor_impl(
     _client: &CpuClient,
     input: &Tensor<CpuRuntime>,
 ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
-    let data = input.to_vec::<f32>();
+    let data = host_vec::<f32, _>(input)?;
     let device = input.device();
 
     let max_abs = data.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
@@ -50,8 +51,8 @@ pub(super) fn dequantize_kv_fp8_per_tensor_impl(
             ),
         });
     }
-    let q_data = quantized.to_vec::<u8>();
-    let scale_val = scale.to_vec::<f32>()[0];
+    let q_data = host_vec::<u8, _>(quantized)?;
+    let scale_val = host_vec::<f32, _>(scale)?[0];
     let device = quantized.device();
 
     let output: Vec<f32> = q_data

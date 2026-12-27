@@ -4,6 +4,7 @@
 //! `reshape_and_cache_*` and share its module cache entry.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_packed, host_vec};
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::safe::LaunchConfig;
 use numr::dtype::DType;
@@ -61,6 +62,9 @@ fn validate_block_mapping(
         }
     }
 
+    check_packed(cache_a, arg_a)?;
+    check_packed(cache_b, arg_b)?;
+
     if cache_b.dtype() != cache_a.dtype() {
         return Err(Error::InvalidArgument {
             arg: arg_b,
@@ -105,7 +109,7 @@ fn validate_block_mapping(
     // Reads indices only, never K/V, and block copy/swap runs once per
     // scheduling step, not per token. Launching unchecked corrupts device
     // memory instead of returning an error.
-    let mapping_host = block_mapping.to_vec::<i32>();
+    let mapping_host = host_vec::<i32, _>(block_mapping)?;
     let num_blocks_a = cache_a.shape()[0];
     let num_blocks_b = cache_b.shape()[0];
     for (i, &b) in mapping_host.iter().enumerate() {

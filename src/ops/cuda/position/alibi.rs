@@ -1,6 +1,7 @@
 //! ALiBi attention bias CUDA launcher
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::check_alibi_scores;
 use crate::ops::traits::AlibiOps;
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::safe::LaunchConfig;
@@ -20,6 +21,7 @@ impl AlibiOps<CudaRuntime> for CudaClient {
         seq_len_q: usize,
         seq_len_k: usize,
     ) -> Result<()> {
+        check_alibi_scores(scores, [batch_size, num_heads, seq_len_q, seq_len_k])?;
         let dtype = scores.dtype();
         let kernel_name = match dtype {
             DType::F32 => "alibi_add_bias_fp32",
@@ -92,6 +94,7 @@ impl AlibiOps<CudaRuntime> for CudaClient {
         seq_len_k: usize,
         position: usize,
     ) -> Result<()> {
+        check_alibi_scores(scores, [batch_size, num_heads, seq_len_q, seq_len_k])?;
         // No `alibi_add_bias_causal_fp8_*` kernel exists in alibi.cu, so FP8
         // falls into the `_` arm below and errors naming the dtype instead of
         // silently running a wrong kernel.

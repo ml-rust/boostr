@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::ops::cuda::kernels::{self, KV_CACHE_INT4_MODULE};
+use crate::ops::impl_generic::operands::{check_elements, check_even_head_dim, element_count};
 use crate::ops::traits::cache::kv_cache_quant::Int4GroupSize;
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::safe::LaunchConfig;
@@ -24,6 +25,8 @@ pub(super) fn quantize_kv_int4_impl(
     Tensor<CudaRuntime>,
     Tensor<CudaRuntime>,
 )> {
+    check_even_head_dim(head_dim)?;
+    check_elements(input, "input", &[num_tokens, head_dim])?;
     let dtype = input.dtype();
     let dtype_suffix = match dtype {
         DType::F32 => "fp32",
@@ -92,6 +95,12 @@ pub(super) fn dequantize_kv_int4_impl(
     group_size: Int4GroupSize,
     output_dtype: DType,
 ) -> Result<Tensor<CudaRuntime>> {
+    check_even_head_dim(head_dim)?;
+    let groups =
+        element_count("num_tokens", &[num_tokens, head_dim])?.div_ceil(group_size as usize);
+    check_elements(packed, "packed", &[num_tokens, head_dim / 2])?;
+    check_elements(scales, "scales", &[groups])?;
+    check_elements(zeros, "zeros", &[groups])?;
     let kernel_name = match output_dtype {
         DType::F32 => "dequantize_kv_int4_per_group_fp32",
         DType::F16 => "dequantize_kv_int4_per_group_fp16",

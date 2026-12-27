@@ -2,6 +2,7 @@
 
 use super::validate::{SamplingLogitsShape, validate_contiguous_arg, validate_sampling_logits};
 use crate::error::Result;
+use crate::ops::impl_generic::operands::host_vec;
 use numr::runtime::Runtime;
 use numr::tensor::Tensor;
 
@@ -25,9 +26,9 @@ pub fn apply_sampling_penalties_impl<R: Runtime>(
     )?;
     validate_contiguous_arg("apply_sampling_penalties", "token_ids", token_ids)?;
     validate_contiguous_arg("apply_sampling_penalties", "token_counts", token_counts)?;
-    let mut logits_vec: Vec<f32> = logits.to_vec();
-    let ids_vec: Vec<i64> = token_ids.to_vec();
-    let counts_vec: Vec<i32> = token_counts.to_vec();
+    let mut logits_vec: Vec<f32> = host_vec(logits)?;
+    let ids_vec: Vec<i64> = host_vec(token_ids)?;
+    let counts_vec: Vec<i32> = host_vec(token_counts)?;
 
     for (&token_id, &count) in ids_vec.iter().zip(counts_vec.iter()) {
         let i = token_id as usize;

@@ -4,6 +4,7 @@
 
 use super::ops::check_shared_dtype;
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_reshape_and_cache, host_vec};
 use numr::runtime::cpu::CpuRuntime;
 use numr::tensor::Tensor;
 
@@ -18,14 +19,13 @@ pub(super) fn reshape_and_cache(
     // key/value: [num_tokens, num_heads, head_dim]
     // key_cache/value_cache: [num_blocks, block_size, num_heads, head_dim]
     // slot_mapping: [num_tokens] (i32) — maps each token to a slot index
+    check_reshape_and_cache(
+        [key, value],
+        [key_cache, value_cache],
+        slot_mapping,
+        block_size,
+    )?;
     let kv_shape = key.shape();
-    if kv_shape.len() != 3 {
-        return Err(Error::InvalidArgument {
-            arg: "key",
-            reason: "expected 3D [num_tokens, num_heads, head_dim]".into(),
-        });
-    }
-
     let num_tokens = kv_shape[0];
     let num_heads = kv_shape[1];
     let head_dim = kv_shape[2];
@@ -37,15 +37,9 @@ pub(super) fn reshape_and_cache(
         ("value_cache", value_cache),
     ])?;
 
-    let slots = slot_mapping.to_vec::<i32>();
+    let slots = host_vec::<i32, _>(slot_mapping)?;
 
     let cache_shape = key_cache.shape();
-    if cache_shape.len() != 4 {
-        return Err(Error::InvalidArgument {
-            arg: "key_cache",
-            reason: "expected 4D [num_blocks, block_size, num_heads, head_dim]".into(),
-        });
-    }
     let num_cache_blocks = cache_shape[0];
     let cache_total_elems: usize = cache_shape.iter().product();
     let cache_stride_block = block_size * num_heads * head_dim;
@@ -103,8 +97,8 @@ pub(super) fn reshape_and_cache(
     // to `return` numr's error type out of this function directly.
     let copied = (|| -> numr::error::Result<()> {
         numr::dispatch_dtype!(dtype, T => {
-            let k_data = key.to_vec::<T>();
-            let v_data = value.to_vec::<T>();
+            let k_data = key.contiguous()?.try_to_vec::<T>()?;
+            let v_data = value.contiguous()?.try_to_vec::<T>()?;
             let kc_ptr = key_cache.ptr() as *mut T;
             let vc_ptr = value_cache.ptr() as *mut T;
 

@@ -4,6 +4,7 @@
 //! Composes numr primitives: argsort, index_select, bincount, cumsum, scatter, cat.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::element_count;
 use numr::dtype::DType;
 use numr::ops::{
     BinaryOps, IndexingOps, ReduceOps, ScalarOps, ShapeOps, SortingOps, TensorOps,
@@ -53,7 +54,22 @@ where
     }
 
     let num_tokens = tok_shape[0];
-    let _hidden_dim = tok_shape[1];
+    if idx_shape[0] != num_tokens {
+        return Err(Error::InvalidArgument {
+            arg: "indices",
+            reason: format!(
+                "expected one row for each of {num_tokens} tokens, got {}",
+                idx_shape[0]
+            ),
+        });
+    }
+    // The offsets are I32 and there is one more of them than experts.
+    if num_experts >= i32::MAX as usize {
+        return Err(Error::InvalidArgument {
+            arg: "num_experts",
+            reason: format!("{num_experts} does not fit the I32 offsets"),
+        });
+    }
     let k = idx_shape[1];
     let total = num_tokens * k;
     let device = tokens.device();
@@ -95,6 +111,17 @@ where
     let counts = client
         .bincount(&sorted_expert_ids, None, num_experts)
         .map_err(Error::Numr)?;
+
+    // `bincount` grows past its minimum length for an index out of range.
+    if counts.numel() != num_experts {
+        return Err(Error::InvalidArgument {
+            arg: "indices",
+            reason: format!(
+                "an index names expert {}, but there are {num_experts}",
+                counts.numel() - 1
+            ),
+        });
+    }
 
     // Convert counts to CSR offsets via GPU ops: [0, c0, c0+c1, ..., total]
     // bincount dtype varies by backend (I64 on CPU, I32 on WebGPU) — cast on GPU first.
@@ -152,15 +179,12 @@ where
     }
     let k = w_shape[1];
 
-    if num_tokens * k != total {
+    if element_count("num_tokens", &[num_tokens, k])? != total {
         return Err(Error::InvalidArgument {
             arg: "num_tokens",
             reason: format!(
-                "num_tokens({}) * k({}) = {} != expert_output rows({})",
-                num_tokens,
-                k,
-                num_tokens * k,
-                total
+                "num_tokens({}) * k({}) != expert_output rows({})",
+                num_tokens, k, total
             ),
         });
     }

@@ -4,6 +4,7 @@
 //! is refused rather than mis-computed by reinterpreting its bytes as f32.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::check_alibi_scores;
 use crate::ops::traits::AlibiOps;
 use crate::ops::traits::position::alibi::alibi_slope;
 use numr::dtype::DType;
@@ -29,6 +30,7 @@ impl AlibiOps<CpuRuntime> for CpuClient {
         seq_len_q: usize,
         seq_len_k: usize,
     ) -> Result<()> {
+        check_alibi_scores(scores, [batch_size, num_heads, seq_len_q, seq_len_k])?;
         check_f32(scores, "scores")?;
         let ptr = scores.ptr() as *mut f32;
 
@@ -59,6 +61,7 @@ impl AlibiOps<CpuRuntime> for CpuClient {
         seq_len_k: usize,
         position: usize,
     ) -> Result<()> {
+        check_alibi_scores(scores, [batch_size, num_heads, seq_len_q, seq_len_k])?;
         check_f32(scores, "scores")?;
         let ptr = scores.ptr() as *mut f32;
 
@@ -67,7 +70,7 @@ impl AlibiOps<CpuRuntime> for CpuClient {
                 for h in 0..num_heads {
                     let slope = alibi_slope(h, num_heads);
                     for qi in 0..seq_len_q {
-                        let abs_qi = qi + position;
+                        let abs_qi = position.saturating_add(qi);
                         for ki in 0..seq_len_k {
                             let idx = ((b * num_heads + h) * seq_len_q + qi) * seq_len_k + ki;
                             if ki > abs_qi {

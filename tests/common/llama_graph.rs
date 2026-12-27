@@ -316,6 +316,7 @@ fn llama_config_from_gguf(metadata: &GgufMetadata) -> Result<UniversalConfig, St
             d_rope: None,
             sliding_window: None,
             use_alibi: false,
+            rope_sections: None,
         }),
         ssm: None,
         moe: None,

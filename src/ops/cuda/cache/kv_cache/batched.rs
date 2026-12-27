@@ -105,11 +105,16 @@ pub(super) fn kv_cache_update_batched(
         });
     }
 
-    if position + new_len > max_seq_len {
-        return Err(Error::InvalidArgument {
-            arg: "position",
-            reason: format!("position {position} + new_len {new_len} > max_seq_len {max_seq_len}"),
-        });
+    match position.checked_add(new_len) {
+        Some(end) if end <= max_seq_len => {}
+        _ => {
+            return Err(Error::InvalidArgument {
+                arg: "position",
+                reason: format!(
+                    "position {position} + new_len {new_len} > max_seq_len {max_seq_len}"
+                ),
+            });
+        }
     }
 
     for layer in 0..num_layers {

@@ -261,6 +261,15 @@ impl KvCacheOps<WgpuRuntime> for WgpuClient {
         validate_f32(value, "reshape_and_cache")?;
         validate_f32(key_cache, "reshape_and_cache")?;
         validate_f32(value_cache, "reshape_and_cache")?;
+        if slot_mapping.dtype() != DType::I32 {
+            return Err(Error::InvalidArgument {
+                arg: "slot_mapping",
+                reason: format!(
+                    "reshape_and_cache requires I32 slot_mapping, got {:?}",
+                    slot_mapping.dtype()
+                ),
+            });
+        }
 
         check_reshape_and_cache(
             [key, value],

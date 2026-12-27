@@ -321,6 +321,9 @@ pub(super) fn parse_dtype(s: &str) -> Result<DType> {
         "I32" | "i32" | "int32" => Ok(DType::I32),
         "I64" | "i64" | "int64" => Ok(DType::I64),
         "U32" | "u32" | "uint32" => Ok(DType::U32),
+        "U64" | "u64" | "uint64" => Ok(DType::U64),
+        "I16" | "i16" | "int16" => Ok(DType::I16),
+        "U16" | "u16" | "uint16" => Ok(DType::U16),
         "I8" | "i8" | "int8" => Ok(DType::I8),
         // GPT-NeoX checkpoints store their causal-mask buffer as U8.
         "U8" | "u8" | "uint8" => Ok(DType::U8),

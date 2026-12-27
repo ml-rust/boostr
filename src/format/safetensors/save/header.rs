@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn test_unsupported_dtype_is_an_error() {
-        let specs: [Spec<'_>; 1] = [("x", &[1], DType::U64)];
+        let specs: [Spec<'_>; 1] = [("x", &[1], DType::Complex64)];
         assert!(encode_header(&specs, None).is_err());
     }
 }

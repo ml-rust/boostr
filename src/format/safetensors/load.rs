@@ -84,6 +84,24 @@ impl SafeTensors {
                     .collect();
                 Tensor::<R>::from_slice(&data, &info.shape, device).map_err(Error::Numr)
             }
+            DType::U64 => {
+                // Little-endian decode, see the I64 arm above.
+                let words = bytes.as_chunks::<8>().0.iter();
+                let data: Vec<u64> = words.map(|b| u64::from_le_bytes(*b)).collect();
+                Tensor::<R>::from_slice(&data, &info.shape, device).map_err(Error::Numr)
+            }
+            DType::I16 => {
+                // Little-endian decode, see the I64 arm above.
+                let words = bytes.as_chunks::<2>().0.iter();
+                let data: Vec<i16> = words.map(|b| i16::from_le_bytes(*b)).collect();
+                Tensor::<R>::from_slice(&data, &info.shape, device).map_err(Error::Numr)
+            }
+            DType::U16 => {
+                // Little-endian decode, see the I64 arm above.
+                let words = bytes.as_chunks::<2>().0.iter();
+                let data: Vec<u16> = words.map(|b| u16::from_le_bytes(*b)).collect();
+                Tensor::<R>::from_slice(&data, &info.shape, device).map_err(Error::Numr)
+            }
             DType::I8 | DType::U8 | DType::Bool => {
                 // Single-byte types have no endianness to decode; load the
                 // raw bytes directly, same as the float arm above.
@@ -92,11 +110,10 @@ impl SafeTensors {
                 Ok(Tensor::<R>::from_storage_contiguous(storage, &info.shape))
             }
             // Reached only if `parse_dtype` is ever extended to accept a
-            // SafeTensors dtype string this arm doesn't yet decode (e.g.
-            // I16/U16/U64, which numr's DType supports but this loader
-            // does not yet handle) or DType gains a variant `parse_dtype`
-            // can never produce (Complex64/128, FP8). Names the dtype so
-            // the caller sees what to add rather than silently coercing it.
+            // SafeTensors dtype string this arm doesn't yet decode, or DType
+            // gains a variant `parse_dtype` can never produce (Complex64/128,
+            // FP8). Names the dtype so the caller sees what to add rather than
+            // silently coercing it.
             other => Err(Error::ModelError {
                 reason: format!("unsupported SafeTensors dtype: {other:?}"),
             }),
@@ -298,6 +315,22 @@ mod tests {
         let tensor = st.load_tensor::<CpuRuntime>("w", &device).unwrap();
         assert_eq!(tensor.dtype(), DType::I8);
         assert_eq!(tensor.to_vec::<i8>(), values);
+    }
+
+    #[test]
+    fn test_load_tensor_i16_u16_u64_roundtrip() {
+        fn load(dtype: &str, bytes: &[u8], len: usize) -> Tensor<CpuRuntime> {
+            let (_, device) = cpu_setup();
+            let f = write_int_tensor_file(dtype, bytes, &[len]);
+            let mut st = SafeTensors::open(f.path()).unwrap();
+            st.load_tensor::<CpuRuntime>("w", &device).unwrap()
+        }
+        let i16s = load("I16", &[0x00, 0x80, 0xff, 0x7f], 2);
+        assert_eq!(i16s.to_vec::<i16>(), [i16::MIN, i16::MAX]);
+        let u16s = load("U16", &[0x01, 0x00, 0xff, 0xff], 2);
+        assert_eq!(u16s.to_vec::<u16>(), [1, u16::MAX]);
+        let u64s = load("U64", &[0xff; 8], 1);
+        assert_eq!(u64s.to_vec::<u64>(), [u64::MAX]);
     }
 
     /// GPT-NeoX stores its causal-mask buffer as U8.

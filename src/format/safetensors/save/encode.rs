@@ -30,6 +30,9 @@ pub(super) fn tensor_to_le_bytes(tensor: &Tensor<CpuRuntime>) -> Result<Vec<u8>>
         DType::BF16 => encode_le(tensor.to_vec::<half::bf16>(), half::bf16::to_le_bytes),
         DType::I64 => encode_le(tensor.to_vec::<i64>(), i64::to_le_bytes),
         DType::I32 => encode_le(tensor.to_vec::<i32>(), i32::to_le_bytes),
+        DType::U64 => encode_le(tensor.to_vec::<u64>(), u64::to_le_bytes),
+        DType::I16 => encode_le(tensor.to_vec::<i16>(), i16::to_le_bytes),
+        DType::U16 => encode_le(tensor.to_vec::<u16>(), u16::to_le_bytes),
         DType::I8 => encode_le(tensor.to_vec::<i8>(), i8::to_le_bytes),
         DType::U32 => encode_le(tensor.to_vec::<u32>(), u32::to_le_bytes),
         // U8 and Bool are stored one byte per element.
@@ -56,6 +59,9 @@ pub(super) fn dtype_name(dtype: DType) -> Result<&'static str> {
         DType::I32 => Ok("I32"),
         DType::I64 => Ok("I64"),
         DType::U32 => Ok("U32"),
+        DType::U64 => Ok("U64"),
+        DType::I16 => Ok("I16"),
+        DType::U16 => Ok("U16"),
         DType::I8 => Ok("I8"),
         DType::U8 => Ok("U8"),
         DType::Bool => Ok("BOOL"),
@@ -76,7 +82,10 @@ mod tests {
     // ===== Save path: per-dtype writing =====
 
     /// Every dtype `parse_dtype` reads, `save_safetensors` must write.
-    const SAVE_DTYPES: [DType; 10] = [
+    const SAVE_DTYPES: [DType; 13] = [
+        DType::U64,
+        DType::I16,
+        DType::U16,
         DType::F32,
         DType::F16,
         DType::BF16,
@@ -102,6 +111,9 @@ mod tests {
                 DType::BF16 => out.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes()),
                 DType::I64 => out.extend_from_slice(&(v as i64).to_le_bytes()),
                 DType::I32 => out.extend_from_slice(&(v as i32).to_le_bytes()),
+                DType::U64 => out.extend_from_slice(&(v as u64).to_le_bytes()),
+                DType::I16 => out.extend_from_slice(&(v as i16).to_le_bytes()),
+                DType::U16 => out.extend_from_slice(&(v as u16).to_le_bytes()),
                 DType::I8 => out.extend_from_slice(&(v as i8).to_le_bytes()),
                 DType::U8 => out.push(v as u8),
                 DType::U32 => out.extend_from_slice(&(v as u32).to_le_bytes()),
@@ -185,6 +197,9 @@ mod tests {
             (DType::I32, "I32"),
             (DType::I64, "I64"),
             (DType::U32, "U32"),
+            (DType::U64, "U64"),
+            (DType::I16, "I16"),
+            (DType::U16, "U16"),
             (DType::I8, "I8"),
             (DType::Bool, "BOOL"),
         ];

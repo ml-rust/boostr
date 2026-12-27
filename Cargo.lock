@@ -1241,8 +1241,6 @@ dependencies = [
 [[package]]
 name = "nexar"
 version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a5b87f2334dfc6dbbbc8ba10bc259ff330120e743ba41f5c2aa93f63435f6ea"
 dependencies = [
  "bytes",
  "crossbeam-queue",
@@ -1323,8 +1321,6 @@ dependencies = [
 [[package]]
 name = "numr"
 version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4fb64001b6e3e989475eacf2b15246d20f2d29ba55a3d1b44d5a0e1cbd65be6"
 dependencies = [
  "bytemuck",
  "cudarc",

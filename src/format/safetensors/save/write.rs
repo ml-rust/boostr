@@ -213,7 +213,7 @@ mod tests {
 
         let storage = numr::tensor::Storage::<CpuRuntime>::from_bytes(
             &7u64.to_le_bytes(),
-            DType::U64,
+            DType::Complex64,
             &device,
         )
         .unwrap();

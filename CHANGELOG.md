@@ -7,6 +7,12 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- SafeTensors files with `I16`, `U16` or `U64` tensors now load, and tensors of those types can be saved.
+
 ## [0.16.0] - 2026-12-27
 
 ### Breaking

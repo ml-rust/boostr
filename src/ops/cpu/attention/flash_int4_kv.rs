@@ -6,6 +6,7 @@
 
 use crate::error::{Error, Result};
 use crate::ops::impl_generic::attention::{StandardAttnConfig, standard_attention_fwd};
+use crate::ops::impl_generic::operands::{check_qkv, host_elements, host_vec};
 use crate::ops::traits::cache::kv_cache_quant::{Int4GroupSize, KvCacheQuantOps};
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -61,6 +62,7 @@ fn dequant_int4_kv(
     let device = quant.device();
     let per_bh_packed = seq_len * packed_head_dim;
     let per_bh_groups = seq_len * groups_per_token;
+    let group_dims = [batch, heads, per_bh_groups];
 
     // Extract once: `Tensor::from_slice` below needs plain slices per (batch,
     // head) anyway, and `KvCacheQuantOps::dequantize_kv_int4` is CPU-only
@@ -68,14 +70,12 @@ fn dequant_int4_kv(
     // `dequantize_kv_int4`'s CPU impl reads scales/zeros as raw F32 bytes
     // (`to_vec::<f32>()`), so the F16 inputs are widened to F32 up front —
     // reinterpreting F16 bytes as F32 would silently corrupt them.
-    let packed_data = quant.to_vec::<u8>();
-    let scale_data: Vec<f32> = scales
-        .to_vec::<half::f16>()
+    let packed_data = host_vec::<u8, _>(quant)?;
+    let scale_data: Vec<f32> = host_elements::<half::f16, _>(scales, scales_name, &group_dims)?
         .into_iter()
         .map(|v| v.to_f32())
         .collect();
-    let zero_data: Vec<f32> = zeros
-        .to_vec::<half::f16>()
+    let zero_data: Vec<f32> = host_elements::<half::f16, _>(zeros, zeros_name, &group_dims)?
         .into_iter()
         .map(|v| v.to_f32())
         .collect();
@@ -103,7 +103,7 @@ fn dequant_int4_kv(
                 group_size,
                 DType::F32,
             )?;
-            let dequant_data = dequant_bh.to_vec::<f32>();
+            let dequant_data = host_vec::<f32, _>(&dequant_bh)?;
             let out_base = bh * seq_len * head_dim;
             out[out_base..out_base + seq_len * head_dim].copy_from_slice(&dequant_data);
         }
@@ -159,6 +159,7 @@ pub(super) fn flash_attention_fwd_int4_kv_impl(
     let v = dequant_int4_kv(
         client, "v_quant", v_quant, "v_scales", v_scales, "v_zeros", v_zeros, group_size,
     )?;
+    check_qkv([q, &k, &v], num_heads, num_heads, head_dim)?;
     let cfg = StandardAttnConfig {
         num_heads,
         num_kv_heads: num_heads,

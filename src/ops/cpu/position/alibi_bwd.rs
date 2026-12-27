@@ -6,6 +6,7 @@
 //! F32 only. Any other dtype is refused rather than mis-computed.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::host_vec;
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
 use numr::tensor::Tensor;
@@ -79,11 +80,11 @@ pub(super) fn alibi_attention_bwd_impl(
     check(k, "k", &[batch_size, num_heads, seq_len_k, head_dim])?;
     check(v, "v", &[batch_size, num_heads, seq_len_k, head_dim])?;
 
-    let go = grad_output.to_vec::<f32>();
-    let p = probs.to_vec::<f32>();
-    let qv = q.to_vec::<f32>();
-    let kv = k.to_vec::<f32>();
-    let vv = v.to_vec::<f32>();
+    let go = host_vec::<f32, _>(grad_output)?;
+    let p = host_vec::<f32, _>(probs)?;
+    let qv = host_vec::<f32, _>(q)?;
+    let kv = host_vec::<f32, _>(k)?;
+    let vv = host_vec::<f32, _>(v)?;
 
     let bh_count = batch_size * num_heads;
     let score_plane = seq_len_q * seq_len_k;

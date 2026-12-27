@@ -3,10 +3,12 @@
 //! state_passing uses a direct loop (avoids O(nchunks) tensor narrow/mul/add/cat overhead).
 //! Other ops delegate to impl_generic (dominated by matmul which is already SIMD-native).
 
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::ops::impl_generic::architecture::ssm_kernels::check_state_passing;
 use crate::ops::impl_generic::architecture::ssm_kernels::{
     ssd_chunk_cumsum_impl, ssd_chunk_scan_impl, ssd_chunk_state_impl,
 };
+use crate::ops::impl_generic::operands::host_vec;
 use crate::ops::traits::architecture::ssm_kernels::SsmKernelOps;
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
 use numr::tensor::Tensor;
@@ -39,15 +41,9 @@ impl SsmKernelOps<CpuRuntime> for CpuClient {
         states: &Tensor<CpuRuntime>,
         dA_cumsum: &Tensor<CpuRuntime>,
     ) -> Result<Tensor<CpuRuntime>> {
+        check_state_passing(states, dA_cumsum)?;
         let s_shape = states.shape();
         let da_shape = dA_cumsum.shape();
-
-        if s_shape.len() != 5 {
-            return Err(Error::InvalidArgument {
-                arg: "states",
-                reason: format!("expected 5D, got {}D", s_shape.len()),
-            });
-        }
 
         let batch = s_shape[0];
         let nchunks = s_shape[1];
@@ -60,11 +56,8 @@ impl SsmKernelOps<CpuRuntime> for CpuClient {
             return Ok(states.clone());
         }
 
-        let states_c = states.contiguous()?;
-        let da_c = dA_cumsum.contiguous()?;
-
-        let states_data = states_c.to_vec::<f32>();
-        let da_data = da_c.to_vec::<f32>();
+        let states_data = host_vec::<f32, _>(states)?;
+        let da_data = host_vec::<f32, _>(dA_cumsum)?;
         let mut out_data = states_data.clone();
 
         // states layout: [batch, nchunks, nheads, headdim, dstate]

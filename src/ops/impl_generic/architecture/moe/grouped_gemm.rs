@@ -4,6 +4,7 @@
 //! Composes numr primitives: narrow, matmul, cat, silu, gelu, gelu_erf.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::host_vec;
 use crate::ops::traits::architecture::moe::MoEActivation;
 use numr::dtype::DType;
 use numr::ops::{ActivationOps, MatmulOps, ShapeOps, TensorOps};
@@ -61,7 +62,8 @@ where
     // `to_vec()` here is called only by the CPU backend — the CUDA and WebGPU backends
     // use fused kernels and never reach this function for grouped GEMM. On CPU there is
     // no device memory, so this is not a GPU↔CPU transfer.
-    let offsets = expert_offsets.to_vec::<i32>();
+    let offsets = host_vec::<i32, _>(expert_offsets)?;
+    check_offsets(&offsets, total_tokens)?;
 
     let mut expert_outputs: Vec<Tensor<R>> = Vec::with_capacity(num_experts);
 
@@ -114,6 +116,21 @@ where
     let output = client.cat(&refs, 0).map_err(Error::Numr)?;
 
     Ok(output)
+}
+
+/// The offsets start at 0, never step back, and end at the token count, so
+/// every token belongs to one expert.
+fn check_offsets(offsets: &[i32], total_tokens: usize) -> Result<()> {
+    let covers = offsets.first() == Some(&0)
+        && offsets.is_sorted()
+        && offsets.last().and_then(|&last| usize::try_from(last).ok()) == Some(total_tokens);
+    if covers {
+        return Ok(());
+    }
+    Err(Error::InvalidArgument {
+        arg: "expert_offsets",
+        reason: format!("must rise from 0 to the token count {total_tokens}, got {offsets:?}"),
+    })
 }
 
 fn validate_grouped_gemm_args<R: Runtime>(

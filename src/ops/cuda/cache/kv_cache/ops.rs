@@ -4,6 +4,7 @@ use super::append_kv_int4;
 use super::batched;
 use super::block_ops;
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_kv_update, check_packed, check_reshape_and_cache};
 use crate::ops::traits::{Int4GroupSize, KvCacheOps};
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::safe::LaunchConfig;
@@ -23,40 +24,14 @@ impl KvCacheOps<CudaRuntime> for CudaClient {
         new_v: &Tensor<CudaRuntime>,
         position: usize,
     ) -> Result<()> {
+        check_kv_update([k_cache, v_cache], [new_k, new_v], position)?;
         let cache_shape = k_cache.shape();
-        let new_shape = new_k.shape();
-
-        if cache_shape.len() != 4 || new_shape.len() != 4 {
-            return Err(Error::InvalidArgument {
-                arg: "shape",
-                reason: "expected 4D [B, H, S, D] tensors".into(),
-            });
-        }
-
-        let batch = cache_shape[0];
-        let num_heads = cache_shape[1];
         let max_seq_len = cache_shape[2];
         let head_dim = cache_shape[3];
-        let new_len = new_shape[2];
-        let outer_size = batch * num_heads;
-
-        // Validate that batch, heads, and head_dim are compatible.
-        if new_shape[0] != batch || new_shape[1] != num_heads || new_shape[3] != head_dim {
-            return Err(Error::InvalidArgument {
-                arg: "shape",
-                reason: format!(
-                    "new_k shape [{},{},{},{}] is incompatible with cache shape [{},{},{},{}]",
-                    new_shape[0],
-                    new_shape[1],
-                    new_len,
-                    new_shape[3],
-                    batch,
-                    num_heads,
-                    max_seq_len,
-                    head_dim,
-                ),
-            });
-        }
+        let new_len = new_k.shape()[2];
+        let outer_size = cache_shape[0] * cache_shape[1];
+        let new_k = &new_k.contiguous()?;
+        let new_v = &new_v.contiguous()?;
 
         // One kernel serves all four tensors, so they must share a dtype.
         let dtype = k_cache.dtype();
@@ -69,16 +44,6 @@ impl KvCacheOps<CudaRuntime> for CudaClient {
                     v_cache.dtype(),
                     new_k.dtype(),
                     new_v.dtype()
-                ),
-            });
-        }
-
-        if position + new_len > max_seq_len {
-            return Err(Error::InvalidArgument {
-                arg: "position",
-                reason: format!(
-                    "position {} + new_len {} > max_seq_len {}",
-                    position, new_len, max_seq_len
                 ),
             });
         }
@@ -173,27 +138,16 @@ impl KvCacheOps<CudaRuntime> for CudaClient {
         slot_mapping: &Tensor<CudaRuntime>,
         block_size: usize,
     ) -> Result<()> {
+        check_reshape_and_cache(
+            [key, value],
+            [key_cache, value_cache],
+            slot_mapping,
+            block_size,
+        )?;
+        check_packed(slot_mapping, "slot_mapping")?;
+        let key = &key.contiguous()?;
+        let value = &value.contiguous()?;
         let k_shape = key.shape();
-        let cache_shape = key_cache.shape();
-
-        if k_shape.len() != 3 {
-            return Err(Error::InvalidArgument {
-                arg: "key",
-                reason: format!(
-                    "expected 3D [num_tokens, num_heads, head_dim], got {}D",
-                    k_shape.len()
-                ),
-            });
-        }
-        if cache_shape.len() != 4 {
-            return Err(Error::InvalidArgument {
-                arg: "key_cache",
-                reason: format!(
-                    "expected 4D [num_blocks, block_size, num_heads, head_dim], got {}D",
-                    cache_shape.len()
-                ),
-            });
-        }
 
         let num_tokens = k_shape[0];
         let num_heads = k_shape[1];

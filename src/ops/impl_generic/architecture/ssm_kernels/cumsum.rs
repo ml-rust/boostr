@@ -1,6 +1,7 @@
 //! SSD chunk cumsum kernel
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::element_count;
 use numr::dtype::DType;
 use numr::ops::{
     ActivationOps, BinaryOps, CumulativeOps, ReduceOps, ScalarOps, ShapeOps, TensorOps, UnaryOps,
@@ -50,10 +51,20 @@ where
     let batch = dt_shape[0];
     let seqlen = dt_shape[1];
     let nheads = dt_shape[2];
+    if chunk_size == 0 {
+        return Err(Error::InvalidArgument {
+            arg: "chunk_size",
+            reason: "must be at least 1".into(),
+        });
+    }
     let nchunks = seqlen.div_ceil(chunk_size);
 
     // Pad seqlen to nchunks * chunk_size if needed
-    let padded_len = nchunks * chunk_size;
+    let padded_len = element_count("chunk_size", &[nchunks, chunk_size])?;
+    element_count(
+        "chunk_size",
+        &[batch, padded_len, nheads, dt.dtype().size_in_bytes()],
+    )?;
     let dt_padded = if padded_len > seqlen {
         let pad_size = padded_len - seqlen;
         let device = dt.device();

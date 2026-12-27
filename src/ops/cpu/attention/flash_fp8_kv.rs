@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::ops::impl_generic::attention::{StandardAttnConfig, standard_attention_fwd};
+use crate::ops::impl_generic::operands::{check_qkv, host_elements, host_vec};
 use numr::dtype::DType;
 use numr::dtype::fp8::fp8_e4m3_to_f32;
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -38,8 +39,12 @@ fn dequant_fp8_kv(
         });
     }
     let (batch, heads, seq_len, head_dim) = (shape[0], shape[1], shape[2], shape[3]);
-    let bytes = quant.to_vec::<u8>();
-    let scale_data = scales.to_vec::<f32>();
+    let bytes = host_vec::<u8, _>(quant)?;
+    let scale_data = if per_token {
+        host_elements::<f32, _>(scales, "scales", &shape[..3])?
+    } else {
+        host_elements::<f32, _>(scales, "scales", &shape[..2])?
+    };
 
     let mut out = vec![0.0f32; bytes.len()];
     for b in 0..batch {
@@ -82,6 +87,8 @@ pub(super) fn flash_attention_fwd_fp8_kv_impl(
 ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
     let k = dequant_fp8_kv(k_quant, k_scales, per_token_scales)?;
     let v = dequant_fp8_kv(v_quant, v_scales, per_token_scales)?;
+    // `k` is 4D here, and `head_dim` is the width it was stored with.
+    check_qkv([q, &k, &v], num_heads, num_heads, k.shape()[3])?;
     let cfg = StandardAttnConfig {
         num_heads,
         num_kv_heads: num_heads,

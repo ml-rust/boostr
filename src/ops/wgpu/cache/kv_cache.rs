@@ -4,6 +4,7 @@
 //! F32 only (WebGPU limitation).
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_no_offset, check_packed, check_reshape_and_cache};
 use crate::ops::traits::{Int4GroupSize, KvCacheOps};
 use numr::dtype::DType;
 use numr::runtime::wgpu::{WgpuClient, WgpuRuntime, get_buffer};
@@ -260,6 +261,23 @@ impl KvCacheOps<WgpuRuntime> for WgpuClient {
         validate_f32(value, "reshape_and_cache")?;
         validate_f32(key_cache, "reshape_and_cache")?;
         validate_f32(value_cache, "reshape_and_cache")?;
+
+        check_reshape_and_cache(
+            [key, value],
+            [key_cache, value_cache],
+            slot_mapping,
+            block_size,
+        )?;
+        for (arg, t) in [
+            ("key", key),
+            ("value", value),
+            ("key_cache", key_cache),
+            ("value_cache", value_cache),
+            ("slot_mapping", slot_mapping),
+        ] {
+            check_packed(t, arg)?;
+            check_no_offset(t, arg)?;
+        }
 
         let key_shape = key.shape();
         let num_tokens = key_shape[0];

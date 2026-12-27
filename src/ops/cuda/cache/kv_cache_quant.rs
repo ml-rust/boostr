@@ -4,6 +4,7 @@
 //! Kernels: kv_cache_fp8.cu, kv_cache_int4.cu, kv_cache_quant.cu, kv_cache_fp8_bwd.cu
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::check_elements;
 use crate::ops::traits::cache::kv_cache_quant::{Int4GroupSize, KvCacheQuantOps};
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::safe::LaunchConfig;
@@ -22,6 +23,7 @@ impl KvCacheQuantOps<CudaRuntime> for CudaClient {
         num_tokens: usize,
         head_dim: usize,
     ) -> Result<(Tensor<CudaRuntime>, Tensor<CudaRuntime>)> {
+        check_elements(input, "input", &[num_tokens, head_dim])?;
         // kv_cache_quant.cu's quantize_kv_fp8_per_token_fp32 could quantize
         // F32 input directly, at full precision. It stays unused here: no
         // matching dequantize_kv_fp8_per_token_fp32 kernel exists anywhere
@@ -99,6 +101,7 @@ impl KvCacheQuantOps<CudaRuntime> for CudaClient {
         seq_len: usize,
         head_dim: usize,
     ) -> Result<(Tensor<CudaRuntime>, Tensor<CudaRuntime>)> {
+        check_elements(input, "input", &[num_heads, seq_len, head_dim])?;
         let dtype = input.dtype();
         let dtype_suffix = match dtype {
             DType::F32 => "fp32",
@@ -161,6 +164,8 @@ impl KvCacheQuantOps<CudaRuntime> for CudaClient {
         head_dim: usize,
         output_dtype: DType,
     ) -> Result<Tensor<CudaRuntime>> {
+        check_elements(quantized, "quantized", &[num_tokens, head_dim])?;
+        check_elements(scales, "scales", &[num_tokens])?;
         // CUDA kernels only support F16/BF16 output; cast F32 to F16 then back
         let target_dtype = match output_dtype {
             DType::F32 => DType::F16, // We'll cast back to F32 later

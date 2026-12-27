@@ -3,6 +3,7 @@
 //! Single-pass gradient unscale + clip with inf/nan detection.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::host_vec;
 use crate::ops::impl_generic::training::dynamic_loss_scale_update_impl;
 use crate::ops::traits::FusedFp8TrainingOps;
 use numr::dtype::DType;
@@ -50,7 +51,7 @@ fn fused_grad_unscale_clip_f32(
     loss_scale: f64,
 ) -> Result<(Tensor<CpuRuntime>, f64, bool)> {
     let n: usize = grad.shape().iter().product();
-    let g = grad.to_vec::<f32>();
+    let g = host_vec::<f32, _>(grad)?;
     let inv_scale = (1.0 / loss_scale) as f32;
     let max_norm_f = max_norm as f32;
 
@@ -93,7 +94,7 @@ fn fused_grad_unscale_clip_f64(
     loss_scale: f64,
 ) -> Result<(Tensor<CpuRuntime>, f64, bool)> {
     let n: usize = grad.shape().iter().product();
-    let g = grad.to_vec::<f64>();
+    let g = host_vec::<f64, _>(grad)?;
     let inv_scale = 1.0 / loss_scale;
 
     // Pass 1: unscale every element + accumulate norm² + detect inf/nan.

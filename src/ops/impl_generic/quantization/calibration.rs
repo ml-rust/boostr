@@ -4,6 +4,7 @@
 //! Composes numr primitives: abs, max, mul, mean, matmul, square, narrow.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::host_vec;
 use numr::dtype::DType;
 use numr::ops::{BinaryOps, MatmulOps, ReduceOps, ScalarOps, ShapeOps, UnaryOps};
 use numr::runtime::{Runtime, RuntimeClient};
@@ -180,8 +181,21 @@ where
 
     let device = weight.device().clone();
     let num_groups = k / group_size as usize;
-    let qmax = (1u64 << num_bits) - 1;
-    let qmax_f = qmax as f64;
+    // A symmetric code keeps one bit for the sign. Past 16 bits an F32 weight
+    // has no more to give.
+    let min_bits = if symmetric { 2 } else { 1 };
+    if !(min_bits..=16).contains(&num_bits) {
+        return Err(Error::InvalidArgument {
+            arg: "num_bits",
+            reason: format!("expected {min_bits} to 16, got {num_bits}"),
+        });
+    }
+    let (qmin, qmax) = if symmetric {
+        let half = 1i32 << (num_bits - 1);
+        (-half as f32, (half - 1) as f32)
+    } else {
+        (0.0, ((1i32 << num_bits) - 1) as f32)
+    };
 
     // Work with a mutable copy of weights — we'll update it column by column
     // to propagate quantization error.
@@ -198,8 +212,8 @@ where
     // since the column loop is inherently sequential and touches individual columns.
     // This is the standard GPTQ approach — the loop is O(K) kernel launches.
 
-    let w_data: Vec<f32> = weight.contiguous()?.to_vec();
-    let h_data: Vec<f32> = h_inv.contiguous()?.to_vec();
+    let w_data: Vec<f32> = host_vec(weight)?;
+    let h_data: Vec<f32> = host_vec(h_inv)?;
 
     let mut w_work = w_data.clone();
     let mut q_out = vec![0.0f32; m * k];
@@ -216,24 +230,19 @@ where
                 let end = start + group_size as usize;
                 let group_vals = &w_work[start..end];
 
-                let (scale, zero) = if symmetric {
-                    let amax = group_vals.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
-                    let s = if amax == 0.0 {
-                        1.0
-                    } else {
-                        amax / (qmax_f as f32 / 2.0)
-                    };
-                    (s, 0.0f32)
+                // The range holds 0, so that 0 keeps an exact code.
+                let vmin = group_vals.iter().copied().fold(0.0f32, f32::min);
+                let vmax = group_vals.iter().copied().fold(0.0f32, f32::max);
+                let range = if symmetric {
+                    vmax.max(-vmin)
                 } else {
-                    let vmin = group_vals.iter().cloned().fold(f32::INFINITY, f32::min);
-                    let vmax = group_vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                    let s = if (vmax - vmin).abs() < 1e-10 {
-                        1.0
-                    } else {
-                        (vmax - vmin) / qmax_f as f32
-                    };
-                    let z = (-vmin / s).round().clamp(0.0, qmax_f as f32);
-                    (s, z)
+                    vmax - vmin
+                };
+                let scale = if range > 0.0 { range / qmax } else { 1.0 };
+                let zero = if symmetric {
+                    0.0
+                } else {
+                    (-vmin / scale).round().clamp(qmin, qmax)
                 };
 
                 scales_out[row * num_groups + group_idx] = scale;
@@ -250,13 +259,8 @@ where
             let zero = zeros_out[row * num_groups + group_idx];
 
             // Quantize
-            let q = if symmetric {
-                let half = qmax_f as f32 / 2.0;
-                ((w_val / scale).round().clamp(-half, half - 1.0) + half) * scale - half * scale
-            } else {
-                let q_int = (w_val / scale + zero).round().clamp(0.0, qmax_f as f32);
-                (q_int - zero) * scale
-            };
+            let code = (w_val / scale + zero).round().clamp(qmin, qmax);
+            let q = (code - zero) * scale;
 
             q_out[idx] = q;
 

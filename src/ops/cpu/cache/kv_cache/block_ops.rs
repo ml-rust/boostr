@@ -5,6 +5,7 @@
 //! path.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_packed, host_vec};
 use numr::dtype::DType;
 use numr::runtime::cpu::CpuRuntime;
 use numr::tensor::Tensor;
@@ -54,6 +55,9 @@ fn validate_block_mapping(
         }
     }
 
+    check_packed(cache_a, arg_a)?;
+    check_packed(cache_b, arg_b)?;
+
     if cache_b.dtype() != cache_a.dtype() {
         return Err(Error::InvalidArgument {
             arg: arg_b,
@@ -82,7 +86,7 @@ fn validate_block_mapping(
             reason: format!("expected I32, got {:?}", block_mapping.dtype()),
         });
     }
-    let mapping = block_mapping.to_vec::<i32>();
+    let mapping = host_vec::<i32, _>(block_mapping)?;
     if !mapping.len().is_multiple_of(2) {
         return Err(Error::InvalidArgument {
             arg: "block_mapping",

@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::ops::impl_generic::attention::{
     StandardAttnConfig, multi_head_attention_impl, standard_attention_bwd,
 };
+use crate::ops::impl_generic::operands::{check_qkv, check_shape};
 use crate::ops::traits::cache::kv_cache_quant::Int4GroupSize;
 use crate::ops::traits::{AttentionOps, AttnOutLayout, FlashAttentionOps, KvSeqLen};
 use numr::autograd::Var;
@@ -135,10 +136,13 @@ impl FlashAttentionOps<CpuRuntime> for CpuClient {
         _lse: &Tensor<CpuRuntime>,
         num_heads: usize,
         num_kv_heads: usize,
-        _head_dim: usize,
+        head_dim: usize,
         causal: bool,
         window_size: usize,
     ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
+        check_qkv([q, k, v], num_heads, num_kv_heads, head_dim)?;
+        check_shape(dout, "dout", q.shape())?;
+        check_shape(output, "output", q.shape())?;
         let cfg = StandardAttnConfig {
             num_heads,
             num_kv_heads,

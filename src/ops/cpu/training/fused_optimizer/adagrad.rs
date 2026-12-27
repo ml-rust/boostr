@@ -1,6 +1,7 @@
 //! CPU Adagrad fused kernel implementations (f32, f64, and widened BF16/F16).
 
 use crate::error::Result;
+use crate::ops::impl_generic::operands::host_vec;
 use numr::runtime::cpu::CpuRuntime;
 use numr::tensor::Tensor;
 
@@ -58,9 +59,9 @@ pub(super) fn fused_adagrad_f32(
     wd: f64,
 ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
     let n: usize = param.shape().iter().product();
-    let p = param.to_vec::<f32>();
-    let g = grad.to_vec::<f32>();
-    let a = accum.to_vec::<f32>();
+    let p = host_vec::<f32, _>(param)?;
+    let g = host_vec::<f32, _>(grad)?;
+    let a = host_vec::<f32, _>(accum)?;
 
     let mut new_p = vec![0.0f32; n];
     let mut new_a = vec![0.0f32; n];
@@ -93,9 +94,9 @@ pub(super) fn fused_adagrad_f64(
     wd: f64,
 ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
     let n: usize = param.shape().iter().product();
-    let p = param.to_vec::<f64>();
-    let g = grad.to_vec::<f64>();
-    let a = accum.to_vec::<f64>();
+    let p = host_vec::<f64, _>(param)?;
+    let g = host_vec::<f64, _>(grad)?;
+    let a = host_vec::<f64, _>(accum)?;
 
     let mut new_p = vec![0.0f64; n];
     let mut new_a = vec![0.0f64; n];

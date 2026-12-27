@@ -81,6 +81,8 @@ where
 {
     let dims = check_gdn_shapes(q, k, v, g, beta, state)?;
     let (batch, heads, s_k, s_v) = (dims.batch, dims.heads, dims.s_k, dims.s_v);
+    // One chunk already covers a short sequence. A longer chunk only adds padding.
+    let chunk_size = chunk_size.min(dims.seq);
     let Chunked {
         n,
         n_chunks,

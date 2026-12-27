@@ -6,6 +6,7 @@ use super::validate::{
     SamplingLogitsShape, validate_contiguous_arg, validate_sampling_logits, validate_scratch_vocab,
 };
 use crate::error::Result;
+use crate::ops::impl_generic::operands::host_vec;
 use crate::ops::traits::inference::sample_seed::SampleSeed;
 use crate::ops::traits::inference::sampling_probs::FilterRule;
 use crate::ops::traits::inference::sampling_scratch::SamplingScratch;
@@ -129,16 +130,16 @@ where
         });
     }
     validate_scratch_vocab("logits_to_token", scratch, vocab_size)?;
-    let all_logits: Vec<f32> = logits.to_vec();
-    let offset = (seq_len - 1) * vocab_size;
-    let mut last_logits: Vec<f32> = all_logits[offset..offset + vocab_size].to_vec();
+    // The last position of the first batch row.
+    let last = logits.narrow(0, 0, 1)?.narrow(1, seq_len - 1, 1)?;
+    let mut last_logits: Vec<f32> = host_vec(&last)?;
 
     // 2. Apply penalties
     if num_unique > 0 {
         validate_contiguous_arg("logits_to_token", "token_ids", token_ids)?;
         validate_contiguous_arg("logits_to_token", "token_counts", token_counts)?;
-        let ids_vec: Vec<i64> = token_ids.to_vec();
-        let counts_vec: Vec<i32> = token_counts.to_vec();
+        let ids_vec: Vec<i64> = host_vec(token_ids)?;
+        let counts_vec: Vec<i32> = host_vec(token_counts)?;
         let penalty_count = num_unique.min(ids_vec.len()).min(counts_vec.len());
 
         for idx in 0..penalty_count {

@@ -3,6 +3,7 @@
 //! Provides correct (but not optimized) implementations for testing.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_even_head_dim, element_count, host_elements};
 use crate::ops::traits::cache::kv_cache_quant::{Int4GroupSize, KvCacheQuantOps};
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -16,7 +17,7 @@ impl KvCacheQuantOps<CpuRuntime> for CpuClient {
         num_tokens: usize,
         head_dim: usize,
     ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
-        let data = input.to_vec::<f32>();
+        let data = host_elements::<f32, _>(input, "input", &[num_tokens, head_dim])?;
         let device = input.device();
         let mut quantized = vec![0u8; num_tokens * head_dim];
         let mut scales = vec![0.0f32; num_tokens];
@@ -50,7 +51,7 @@ impl KvCacheQuantOps<CpuRuntime> for CpuClient {
         seq_len: usize,
         head_dim: usize,
     ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
-        let data = input.to_vec::<f32>();
+        let data = host_elements::<f32, _>(input, "input", &[num_heads, seq_len, head_dim])?;
         let device = input.device();
         let span = seq_len * head_dim;
         let mut quantized = vec![0u8; num_heads * span];
@@ -86,8 +87,8 @@ impl KvCacheQuantOps<CpuRuntime> for CpuClient {
         head_dim: usize,
         output_dtype: DType,
     ) -> Result<Tensor<CpuRuntime>> {
-        let q_data = quantized.to_vec::<u8>();
-        let s_data = scales.to_vec::<f32>();
+        let q_data = host_elements::<u8, _>(quantized, "quantized", &[num_tokens, head_dim])?;
+        let s_data = host_elements::<f32, _>(scales, "scales", &[num_tokens])?;
         let device = quantized.device();
 
         let mut output = vec![0.0f32; num_tokens * head_dim];
@@ -137,7 +138,8 @@ impl KvCacheQuantOps<CpuRuntime> for CpuClient {
         head_dim: usize,
         group_size: Int4GroupSize,
     ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
-        let data = input.to_vec::<f32>();
+        check_even_head_dim(head_dim)?;
+        let data = host_elements::<f32, _>(input, "input", &[num_tokens, head_dim])?;
         let device = input.device();
         let gs = group_size as usize;
         let num_groups = (num_tokens * head_dim).div_ceil(gs);
@@ -189,9 +191,12 @@ impl KvCacheQuantOps<CpuRuntime> for CpuClient {
         group_size: Int4GroupSize,
         output_dtype: DType,
     ) -> Result<Tensor<CpuRuntime>> {
-        let p_data = packed.to_vec::<u8>();
-        let s_data = scales.to_vec::<f32>();
-        let z_data = zeros.to_vec::<f32>();
+        check_even_head_dim(head_dim)?;
+        let p_data = host_elements::<u8, _>(packed, "packed", &[num_tokens, head_dim / 2])?;
+        let groups =
+            element_count("num_tokens", &[num_tokens, head_dim])?.div_ceil(group_size as usize);
+        let s_data = host_elements::<f32, _>(scales, "scales", &[groups])?;
+        let z_data = host_elements::<f32, _>(zeros, "zeros", &[groups])?;
         let device = packed.device();
         let gs = group_size as usize;
 
@@ -226,7 +231,7 @@ impl KvCacheQuantOps<CpuRuntime> for CpuClient {
         num_tokens: usize,
         head_dim: usize,
     ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
-        let data = input.to_vec::<f32>();
+        let data = host_elements::<f32, _>(input, "input", &[num_tokens, head_dim])?;
         let device = input.device();
         let mut quantized = vec![0i8; num_tokens * head_dim];
         let mut scales = vec![0.0f32; num_tokens];
@@ -261,8 +266,8 @@ impl KvCacheQuantOps<CpuRuntime> for CpuClient {
         num_tokens: usize,
         head_dim: usize,
     ) -> Result<Tensor<CpuRuntime>> {
-        let q_data = quantized.to_vec::<i8>();
-        let s_data = scales.to_vec::<f32>();
+        let q_data = host_elements::<i8, _>(quantized, "quantized", &[num_tokens, head_dim])?;
+        let s_data = host_elements::<f32, _>(scales, "scales", &[num_tokens])?;
         let device = quantized.device();
 
         let mut output = vec![0.0f32; num_tokens * head_dim];

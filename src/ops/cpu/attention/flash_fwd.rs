@@ -15,6 +15,7 @@ use crate::ops::impl_generic::attention::{
     StandardAttnConfig, clamped_kv_ends, standard_attention_fwd, standard_attention_fwd_kv_start,
     validate_kv_start, validate_row_bounds,
 };
+use crate::ops::impl_generic::operands::{check_qkv, host_vec};
 use crate::ops::traits::{AttnOutLayout, KvSeqLen};
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -36,6 +37,7 @@ pub(super) fn flash_attention_fwd_cpu(
     kv_start: Option<&Tensor<CpuRuntime>>,
     out_layout: AttnOutLayout,
 ) -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>)> {
+    check_qkv([q, k, v], num_heads, num_kv_heads, head_dim)?;
     // A shared length narrows K/V once for the whole batch, then runs as if
     // the buffer were that long.
     if let Some(KvSeqLen::Shared(seq_len)) = kv_seq_len {
@@ -65,7 +67,7 @@ pub(super) fn flash_attention_fwd_cpu(
     let starts: Option<Vec<i32>> = match kv_start {
         Some(t) => {
             validate_kv_start(t, batch)?;
-            Some(t.to_vec::<i32>())
+            Some(host_vec::<i32, _>(t)?)
         }
         None => None,
     };
@@ -76,7 +78,7 @@ pub(super) fn flash_attention_fwd_cpu(
         Some(KvSeqLen::PerRow(t)) => {
             validate_row_bounds(t, batch, "kv_seq_len")?;
             Some(clamped_kv_ends(
-                &t.to_vec::<i32>(),
+                &host_vec::<i32, _>(t)?,
                 starts.as_deref(),
                 k.shape()[2],
             )?)
@@ -110,7 +112,6 @@ pub(super) fn flash_attention_fwd_cpu(
         return Ok((out_layout.from_head_major(out)?, lse));
     }
 
-    let _ = head_dim; // validated by shape
     let cfg = StandardAttnConfig {
         num_heads,
         num_kv_heads,

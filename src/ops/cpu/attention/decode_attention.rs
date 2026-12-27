@@ -64,7 +64,10 @@ pub fn fused_decode_attention(
     let scale = (head_dim as f64).sqrt().recip();
     let kv_group_size = num_heads / num_kv_heads;
 
-    // Get raw data
+    // The slices below start at the storage, so each operand must fill it.
+    let q = q.contiguous()?;
+    let k = k.contiguous()?;
+    let v = v.contiguous()?;
     let q_data = unsafe { q.storage().as_host_slice::<f32>() };
     let k_data = unsafe { k.storage().as_host_slice::<f32>() };
     let v_data = unsafe { v.storage().as_host_slice::<f32>() };

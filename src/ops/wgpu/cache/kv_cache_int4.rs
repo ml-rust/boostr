@@ -8,6 +8,9 @@ use super::kv_cache_quant::{
     DEQUANT_INT4_SRC, QUANT_INT4_SRC, QuantParams, create_params_buf, dispatch, validate_f32,
 };
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{
+    check_elements, check_even_head_dim, check_no_offset, element_count,
+};
 use crate::ops::traits::Int4GroupSize;
 use numr::dtype::DType;
 use numr::runtime::wgpu::{WgpuClient, WgpuRuntime, get_buffer};
@@ -24,6 +27,9 @@ pub(super) fn quantize_kv_int4_impl(
     Tensor<WgpuRuntime>,
     Tensor<WgpuRuntime>,
 )> {
+    check_even_head_dim(head_dim)?;
+    check_elements(input, "input", &[num_tokens, head_dim])?;
+    check_no_offset(input, "input")?;
     validate_f32(input, "quantize_kv_int4")?;
 
     let group_sz = group_size as usize;
@@ -87,6 +93,15 @@ pub(super) fn dequantize_kv_int4_impl(
     group_size: Int4GroupSize,
     output_dtype: DType,
 ) -> Result<Tensor<WgpuRuntime>> {
+    check_even_head_dim(head_dim)?;
+    let groups =
+        element_count("num_tokens", &[num_tokens, head_dim])?.div_ceil(group_size as usize);
+    check_elements(packed, "packed", &[num_tokens, head_dim / 2])?;
+    check_no_offset(packed, "packed")?;
+    check_elements(scales, "scales", &[groups])?;
+    check_no_offset(scales, "scales")?;
+    check_elements(zeros, "zeros", &[groups])?;
+    check_no_offset(zeros, "zeros")?;
     validate_f32(packed, "dequantize_kv_int4")?;
     validate_f32(scales, "dequantize_kv_int4")?;
     validate_f32(zeros, "dequantize_kv_int4")?;

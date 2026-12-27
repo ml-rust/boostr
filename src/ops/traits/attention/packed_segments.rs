@@ -143,13 +143,13 @@ pub(crate) fn validate_host_cu_seqlens(
     batch_size: usize,
     total_tokens: usize,
 ) -> Result<()> {
-    if offsets.len() != batch_size + 1 {
+    if offsets.len().checked_sub(1) != Some(batch_size) {
         return Err(Error::InvalidArgument {
             arg,
             reason: format!(
                 "host cu_seqlens holds {} entries, batch_size {batch_size} needs {}",
                 offsets.len(),
-                batch_size + 1
+                batch_size.saturating_add(1)
             ),
         });
     }

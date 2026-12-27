@@ -1,5 +1,6 @@
 //! SSD chunk state and state-passing kernels
 
+use super::shapes::{check_chunk_state, check_state_passing};
 use crate::error::{Error, Result};
 use numr::dtype::DType;
 use numr::ops::{
@@ -38,6 +39,7 @@ where
     // b: [batch, seqlen, ngroups, dstate]
     // dt: [batch, nheads, nchunks, chunk_size]
     // dA_cumsum: [batch, nheads, nchunks, chunk_size]
+    check_chunk_state(x, b, dt, dA_cumsum)?;
     let x_shape = x.shape();
     let b_shape = b.shape();
     let da_shape = dA_cumsum.shape();
@@ -180,6 +182,7 @@ where
 {
     // states: [batch, nchunks, nheads, headdim, dstate]
     // dA_cumsum: [batch, nheads, nchunks, chunk_size]
+    check_state_passing(states, dA_cumsum)?;
     let s_shape = states.shape();
     let da_shape = dA_cumsum.shape();
 

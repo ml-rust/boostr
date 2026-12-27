@@ -2,6 +2,7 @@
 //! runs the kernels, and casts the results back to the input dtype.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::check_shape;
 use crate::ops::traits::VarLenAttentionOps;
 use crate::ops::traits::attention::packed_segments::validate_host_cu_seqlens;
 use numr::dtype::DType;
@@ -117,8 +118,8 @@ impl VarLenAttentionOps<CpuRuntime> for CpuClient {
             ],
         )?;
         let (tq, tk) = check_qkv(OP, q, k, v, num_heads, num_kv_heads, head_dim)?;
-        packed_shape(OP, "dout", dout, num_heads, head_dim)?;
-        packed_shape(OP, "output", output, num_heads, head_dim)?;
+        check_shape(dout, "dout", &[tq, num_heads, head_dim])?;
+        check_shape(output, "output", &[tq, num_heads, head_dim])?;
         if lse.dtype() != DType::F32 || lse.shape() != [tq, num_heads] {
             return Err(Error::InvalidArgument {
                 arg: "lse",

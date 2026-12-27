@@ -3,6 +3,7 @@
 //! F32 only (WebGPU limitation).
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_alibi_scores, check_no_offset};
 use crate::ops::traits::AlibiOps;
 use numr::dtype::DType;
 use numr::runtime::wgpu::{WgpuClient, WgpuRuntime, get_buffer};
@@ -43,6 +44,8 @@ impl AlibiOps<WgpuRuntime> for WgpuClient {
         seq_len_q: usize,
         seq_len_k: usize,
     ) -> Result<()> {
+        check_alibi_scores(scores, [batch_size, num_heads, seq_len_q, seq_len_k])?;
+        check_no_offset(scores, "scores")?;
         validate_f32(scores, "alibi_add_bias")?;
 
         let scores_buf = get_buffer(scores.storage().ptr()).ok_or_else(|| Error::KernelError {
@@ -117,6 +120,8 @@ impl AlibiOps<WgpuRuntime> for WgpuClient {
         seq_len_k: usize,
         position: usize,
     ) -> Result<()> {
+        check_alibi_scores(scores, [batch_size, num_heads, seq_len_q, seq_len_k])?;
+        check_no_offset(scores, "scores")?;
         validate_f32(scores, "alibi_add_bias_causal")?;
 
         let scores_buf = get_buffer(scores.storage().ptr()).ok_or_else(|| Error::KernelError {

@@ -4,6 +4,7 @@
 //! Other ops delegate to impl_generic (dominated by matmul which is already native).
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::architecture::ssm_kernels::check_state_passing;
 use crate::ops::impl_generic::architecture::ssm_kernels::{
     ssd_chunk_cumsum_impl, ssd_chunk_scan_impl, ssd_chunk_state_impl,
 };
@@ -69,15 +70,9 @@ impl SsmKernelOps<WgpuRuntime> for WgpuClient {
     ) -> Result<Tensor<WgpuRuntime>> {
         validate_f32(states, "ssd_state_passing")?;
 
+        check_state_passing(states, dA_cumsum)?;
         let s_shape = states.shape();
         let da_shape = dA_cumsum.shape();
-
-        if s_shape.len() != 5 {
-            return Err(Error::InvalidArgument {
-                arg: "states",
-                reason: format!("expected 5D, got {}D", s_shape.len()),
-            });
-        }
 
         let batch = s_shape[0];
         let nchunks = s_shape[1];

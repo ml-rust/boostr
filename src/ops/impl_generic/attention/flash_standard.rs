@@ -359,7 +359,8 @@ pub fn build_attention_mask<R: Runtime<DType = DType>>(
     for i in 0..seq_len_q {
         let q_pos = key_offset + i;
         for j in 0..seq_len_k {
-            let masked = (causal && j > q_pos) || (window_size > 0 && (j + window_size) <= q_pos);
+            let masked = (causal && j > q_pos)
+                || (window_size > 0 && j.saturating_add(window_size) <= q_pos);
             if masked {
                 mask_data[i * seq_len_k + j] = f32::NEG_INFINITY;
             }

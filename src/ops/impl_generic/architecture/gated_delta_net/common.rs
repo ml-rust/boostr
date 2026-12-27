@@ -160,7 +160,14 @@ pub fn check_gdn_conv_shapes<R: Runtime>(
         key_dim,
         value_dim,
     };
-    expect_shape(qkv, "qkv", &[batch, seq, 2 * key_dim + value_dim])?;
+    let width = key_dim
+        .checked_mul(2)
+        .and_then(|w| w.checked_add(value_dim))
+        .ok_or_else(|| Error::InvalidArgument {
+            arg: "qkv",
+            reason: format!("key_dim {key_dim} and value_dim {value_dim} are too large to add"),
+        })?;
+    expect_shape(qkv, "qkv", &[batch, seq, width])?;
     expect_shape(alpha_raw, "alpha_raw", &[batch, seq, h_v])?;
     expect_shape(beta_raw, "beta_raw", &[batch, seq, h_v])?;
     expect_shape(dt_bias, "dt_bias", &[h_v])?;

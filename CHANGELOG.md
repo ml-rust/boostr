@@ -9,8 +9,18 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The `wgpu` feature uses wgpu 31 and needs the next numr release.
+- The gated delta net runs short sequences faster on the CPU.
+
 ### Fixed
 
+- Attention, state space, cache, position and optimizer kernels refuse tensors of the wrong shape or dtype, where they could read or write outside them.
+- Fused optimizers, KV caches and state space kernels accept transposed and sliced tensors, where they read the wrong elements.
+- Attention over a single token returns the right answer for a sliced or transposed input.
+- GPTQ calibration quantizes against the range of the weights it is given, which makes its result more accurate.
+- Empty batches, token ids outside the vocabulary and page tables outside the cache return an error instead of ending the process.
 - Opening a SafeTensors file refuses a tensor whose data does not match its shape; loading one could read memory outside the tensor.
 - A damaged GGUF file returns an error instead of ending the process or asking for far more memory than the file holds.
 - GGUF version 1 files load; their 32-bit lengths were read as 64-bit ones.

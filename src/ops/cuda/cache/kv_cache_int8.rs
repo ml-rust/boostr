@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::ops::cuda::kernels::{self, KV_CACHE_QUANT_MODULE};
+use crate::ops::impl_generic::operands::check_elements;
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::safe::LaunchConfig;
 use numr::dtype::DType;
@@ -18,6 +19,7 @@ pub(super) fn quantize_kv_int8_impl(
     num_tokens: usize,
     head_dim: usize,
 ) -> Result<(Tensor<CudaRuntime>, Tensor<CudaRuntime>)> {
+    check_elements(input, "input", &[num_tokens, head_dim])?;
     let dtype = input.dtype();
     let dtype_suffix = match dtype {
         DType::F32 => "fp32",
@@ -74,6 +76,8 @@ pub(super) fn dequantize_kv_int8_impl(
     num_tokens: usize,
     head_dim: usize,
 ) -> Result<Tensor<CudaRuntime>> {
+    check_elements(quantized, "quantized", &[num_tokens, head_dim])?;
+    check_elements(scales, "scales", &[num_tokens])?;
     let device = quantized.device();
     let device_index = device.id();
     let module =

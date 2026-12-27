@@ -7,6 +7,7 @@ use super::batched;
 use super::block_ops;
 use super::reshape_and_cache;
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::check_kv_update;
 use crate::ops::traits::{Int4GroupSize, KvCacheOps};
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -43,49 +44,12 @@ impl KvCacheOps<CpuRuntime> for CpuClient {
         new_v: &Tensor<CpuRuntime>,
         position: usize,
     ) -> Result<()> {
+        check_kv_update([k_cache, v_cache], [new_k, new_v], position)?;
         let cache_shape = k_cache.shape();
-        let new_shape = new_k.shape();
-
-        if cache_shape.len() != 4 || new_shape.len() != 4 {
-            return Err(Error::InvalidArgument {
-                arg: "shape",
-                reason: "expected 4D [B, H, S, D] tensors".into(),
-            });
-        }
-
-        let batch = cache_shape[0];
-        let num_heads = cache_shape[1];
+        let runs = cache_shape[0] * cache_shape[1];
         let max_seq_len = cache_shape[2];
         let head_dim = cache_shape[3];
-        let new_len = new_shape[2];
-
-        // Validate that batch, heads, and head_dim are compatible.
-        if new_shape[0] != batch || new_shape[1] != num_heads || new_shape[3] != head_dim {
-            return Err(Error::InvalidArgument {
-                arg: "shape",
-                reason: format!(
-                    "new_k shape [{},{},{},{}] is incompatible with cache shape [{},{},{},{}]",
-                    new_shape[0],
-                    new_shape[1],
-                    new_len,
-                    new_shape[3],
-                    batch,
-                    num_heads,
-                    max_seq_len,
-                    head_dim,
-                ),
-            });
-        }
-
-        if position + new_len > max_seq_len {
-            return Err(Error::InvalidArgument {
-                arg: "position",
-                reason: format!(
-                    "position {} + new_len {} > max_seq_len {}",
-                    position, new_len, max_seq_len
-                ),
-            });
-        }
+        let new_len = new_k.shape()[2];
 
         let dtype = check_shared_dtype(&[
             ("k_cache", k_cache),
@@ -94,35 +58,26 @@ impl KvCacheOps<CpuRuntime> for CpuClient {
             ("new_v", new_v),
         ])?;
 
-        // Copy using byte-level operations to support any dtype (F32, BF16, F16, etc.)
-        // Use raw pointers directly since both source and dest are CPU memory.
-        // Cannot use to_vec::<u8>() because Storage::to_vec uses inner.len (element count)
-        // as the number of T values, which gives wrong byte count for non-u8 dtypes.
-        let elem_size = dtype.size_in_bytes();
-        let nk_ptr = new_k.ptr() as *const u8;
-        let nv_ptr = new_v.ptr() as *const u8;
-        let kc_ptr = k_cache.ptr() as *mut u8;
-        let vc_ptr = v_cache.ptr() as *mut u8;
+        let new_k = new_k.contiguous()?;
+        let new_v = new_v.contiguous()?;
 
-        for b in 0..batch {
-            for h in 0..num_heads {
-                for s in 0..new_len {
-                    let src_offset = ((b * num_heads + h) * new_len + s) * head_dim * elem_size;
-                    let dst_offset =
-                        ((b * num_heads + h) * max_seq_len + (position + s)) * head_dim * elem_size;
-                    let row_bytes = head_dim * elem_size;
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            nk_ptr.add(src_offset),
-                            kc_ptr.add(dst_offset),
-                            row_bytes,
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            nv_ptr.add(src_offset),
-                            vc_ptr.add(dst_offset),
-                            row_bytes,
-                        );
-                    }
+        // Bytes, so that one path serves every dtype. The new tokens of one
+        // head follow each other in the cache too, so each head is one copy.
+        let row_bytes = head_dim * dtype.size_in_bytes();
+        let run_bytes = new_len * row_bytes;
+        for (new, cache) in [(&new_k, k_cache), (&new_v, v_cache)] {
+            let src = new.ptr() as *const u8;
+            let dst = cache.ptr() as *mut u8;
+            for run in 0..runs {
+                // SAFETY: `check_kv_update` proved that both tensors are packed,
+                // that they agree on every extent but the length, and that
+                // `position + new_len` fits in the cache.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(run * run_bytes),
+                        dst.add((run * max_seq_len + position) * row_bytes),
+                        run_bytes,
+                    );
                 }
             }
         }

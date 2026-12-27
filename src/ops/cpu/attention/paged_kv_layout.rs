@@ -7,6 +7,7 @@
 //! gathered contiguous tensors.
 
 use crate::error::{Error, Result};
+use crate::ops::impl_generic::operands::{check_paged_cache, check_shape, read_block_table};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
 use numr::tensor::Tensor;
 
@@ -38,7 +39,14 @@ pub(super) fn gather_paged_kv(
     head_dim: usize,
     block_size: usize,
 ) -> Result<Tensor<CpuRuntime>> {
-    let bt_data = block_table.to_vec::<i32>();
+    check_paged_cache(kv_blocks, num_kv_heads, head_dim, block_size)?;
+    let bt_data = read_block_table(
+        block_table,
+        batch_size,
+        seq_len_k,
+        block_size,
+        kv_blocks.shape()[0],
+    )?;
     let max_num_blocks = block_table.shape()[1];
     let dtype = kv_blocks.dtype();
     let device = kv_blocks.device();
@@ -50,7 +58,7 @@ pub(super) fn gather_paged_kv(
     // `return` numr's error type out of this function directly.
     let gathered = (|| -> numr::error::Result<Tensor<CpuRuntime>> {
         numr::dispatch_dtype!(dtype, T => {
-            let kv_data = kv_blocks.to_vec::<T>();
+            let kv_data = kv_blocks.contiguous()?.try_to_vec::<T>()?;
             let mut out = vec![T::default(); batch_size * num_kv_heads * seq_len_k * head_dim];
 
             for b in 0..batch_size {
@@ -96,7 +104,19 @@ pub(super) fn scatter_to_paged(
     head_dim: usize,
     block_size: usize,
 ) -> Result<Tensor<CpuRuntime>> {
-    let bt_data = block_table.to_vec::<i32>();
+    check_paged_cache(kv_blocks_ref, num_kv_heads, head_dim, block_size)?;
+    check_shape(
+        grad_cont,
+        "grad_cont",
+        &[batch_size, num_kv_heads, seq_len_k, head_dim],
+    )?;
+    let bt_data = read_block_table(
+        block_table,
+        batch_size,
+        seq_len_k,
+        block_size,
+        kv_blocks_ref.shape()[0],
+    )?;
     let max_num_blocks = block_table.shape()[1];
     let block_shape = kv_blocks_ref.shape();
     let dtype = kv_blocks_ref.dtype();
@@ -119,7 +139,7 @@ pub(super) fn scatter_to_paged(
     // unsupported/feature-gated dtype arms return numr's own error type.
     let scattered = (|| -> numr::error::Result<Tensor<CpuRuntime>> {
         numr::dispatch_dtype!(dtype, T => {
-            let grad_data = grad_cont.to_vec::<T>();
+            let grad_data = grad_cont.contiguous()?.try_to_vec::<T>()?;
             let mut out = vec![T::default(); total_blocks * block_size * num_kv_heads * head_dim];
 
             for b in 0..batch_size {

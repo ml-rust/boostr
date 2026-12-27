@@ -88,8 +88,27 @@ impl<'s> Walker<'s> {
         }
     }
 
-    /// Whitespace between tokens: at most `max_whitespace` of space, `\t` and `\n`.
+    /// Whitespace between tokens: the run of [`Self::edge_ws`], or one
+    /// newline and at most `max_indent` of space and `\t`.
     pub(super) fn ws(&mut self) -> Expr {
+        let run = self.edge_ws();
+        let max = self.opts.max_indent;
+        if run == Expr::Empty || max == 0 {
+            return run;
+        }
+        self.rule("gap", |_| {
+            let blank = Expr::Class {
+                negated: false,
+                ranges: vec![(' ', ' '), ('\t', '\t')],
+            };
+            let line = Expr::seq(vec![Expr::literal("\n"), Expr::repeat(blank, 0, Some(max))]);
+            Expr::alt(vec![run, line])
+        })
+    }
+
+    /// Whitespace at the ends of the text: at most `max_whitespace` of space,
+    /// `\t` and `\n`. A model that may indent here pads instead of starting.
+    fn edge_ws(&mut self) -> Expr {
         let max = self.opts.max_whitespace;
         if max == 0 {
             return Expr::Empty;
@@ -207,7 +226,7 @@ impl<'s> Walker<'s> {
                 ));
             }
         };
-        let ws = self.ws();
+        let ws = self.edge_ws();
         let mut rules = Vec::with_capacity(self.rules.len().saturating_add(1));
         rules.push((ROOT_RULE.to_string(), Expr::seq(vec![ws.clone(), root, ws])));
         rules.append(&mut self.rules);

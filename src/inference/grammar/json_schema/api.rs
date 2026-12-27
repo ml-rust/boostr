@@ -298,6 +298,37 @@ mod tests {
         assert_eq!(unwrap_response_format(&json!(true)), &json!(true));
     }
 
+    /// The first line of a nested list starts four spaces in or more.
+    #[test]
+    fn indented_json_is_in_the_language() {
+        let value = json!({"fruits": ["apples", "mangoes"], "store": {"city": ["Ipoh"]}});
+        let list = json!({"type": "array", "items": {"type": "string"}});
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "fruits": list,
+                "store": {"type": "object", "properties": {"city": list}, "required": ["city"]},
+            },
+            "required": ["fruits", "store"],
+        });
+        let two = serde_json::to_string_pretty(&value).unwrap();
+        let four = two.replace("  ", "    ");
+        let o = SchemaOptions::default();
+        let limits = CompileLimits::default();
+        let object = json_object_grammar(&o).unwrap().compile(&limits).unwrap();
+        for d in [compile_json_schema(&schema, &o, &limits).unwrap(), object] {
+            check(
+                &d,
+                &[&value.to_string(), &two, &four],
+                &[
+                    &format!("\n    {two}"),
+                    &format!("{two}\n    "),
+                    &two.replacen('\n', "\n\n\n", 1),
+                ],
+            );
+        }
+    }
+
     #[test]
     fn the_grammar_root_wraps_the_schema_in_whitespace() {
         let grammar = json_schema_to_grammar(&json!({"type": "null"}), &opts());

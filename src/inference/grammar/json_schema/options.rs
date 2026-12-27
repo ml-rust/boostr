@@ -21,6 +21,12 @@ pub struct SchemaOptions {
     ///
     /// A run holds space, `\t` and `\n` only. 0 gives compact JSON. Default 2.
     pub max_whitespace: u32,
+    /// Maximum indent of a line that starts between two tokens. Default 16.
+    ///
+    /// Between tokens one newline and up to this many spaces or tabs are
+    /// allowed besides the `max_whitespace` run, so indented JSON fits. 16 is
+    /// four levels of four spaces. No effect when `max_whitespace` is 0.
+    pub max_indent: u32,
     /// Policy for a validation keyword that a grammar cannot enforce. Default true.
     ///
     /// True makes such a keyword an `Unsupported` error. False ignores it,
@@ -39,6 +45,7 @@ impl Default for SchemaOptions {
             max_depth: 6,
             max_value_depth: 4,
             max_whitespace: 2,
+            max_indent: 16,
             strict_keywords: true,
             additional_properties_default: false,
         }
@@ -55,6 +62,7 @@ mod tests {
         assert_eq!(opts.max_depth, 6);
         assert_eq!(opts.max_value_depth, 4);
         assert_eq!(opts.max_whitespace, 2);
+        assert_eq!(opts.max_indent, 16);
         assert!(opts.strict_keywords);
         assert!(!opts.additional_properties_default);
     }

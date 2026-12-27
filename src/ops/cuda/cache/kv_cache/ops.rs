@@ -62,6 +62,9 @@ impl KvCacheOps<CudaRuntime> for CudaClient {
         };
 
         let total_elements = outer_size * new_len * head_dim;
+        if total_elements == 0 {
+            return Ok(());
+        }
         let threads = 256;
         let blocks = total_elements.div_ceil(threads);
 
@@ -154,6 +157,30 @@ impl KvCacheOps<CudaRuntime> for CudaClient {
         let head_dim = k_shape[2];
 
         let dtype = key.dtype();
+        if value.dtype() != dtype || key_cache.dtype() != dtype || value_cache.dtype() != dtype {
+            return Err(Error::InvalidArgument {
+                arg: "dtype",
+                reason: format!(
+                    "key {:?}, value {:?}, key_cache {:?}, value_cache {:?} must all match",
+                    dtype,
+                    value.dtype(),
+                    key_cache.dtype(),
+                    value_cache.dtype()
+                ),
+            });
+        }
+        if slot_mapping.dtype() != DType::I32 {
+            return Err(Error::InvalidArgument {
+                arg: "slot_mapping",
+                reason: format!(
+                    "expected I32 slot_mapping for reshape_and_cache, got {:?}",
+                    slot_mapping.dtype()
+                ),
+            });
+        }
+        if num_tokens == 0 || num_heads == 0 {
+            return Ok(());
+        }
         let kernel_name = match dtype {
             DType::F32 => "reshape_and_cache_f32",
             DType::F16 => "reshape_and_cache_f16",

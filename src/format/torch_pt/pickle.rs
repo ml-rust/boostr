@@ -1,10 +1,10 @@
 //! Minimal pickle virtual machine covering the opcodes `torch.save` emits.
 
 use super::reader::{
-    from_utf8, memo_get, pop, read_bytes, read_exact, read_i32, read_line, read_signed_long,
-    read_u16, read_u32, read_u64,
+    append, from_utf8, memo_get, pop, pop_to_mark, read_bytes, read_exact, read_i32, read_line,
+    read_signed_long, read_u16, read_u32, read_u64, set_items,
 };
-use super::reduce::{apply_reduce, finalize_root, resolve_persistent_id};
+use super::reduce::{apply_reduce, build, finalize_root, new_object, resolve_persistent_id};
 use super::types::{PValue, PtContents};
 use crate::error::{Error, Result};
 use std::collections::HashMap;
@@ -32,8 +32,8 @@ pub(super) fn parse_pickle(bytes: &[u8]) -> Result<PtContents> {
                 let mut v = [0u8; 8];
                 read_exact(&mut cur, &mut v)?;
             }
-            b'}' => stack.push(PValue::Dict(Vec::new())),
-            b']' => stack.push(PValue::List(Vec::new())),
+            b'}' => stack.push(PValue::dict()),
+            b']' => stack.push(PValue::list(Vec::new())),
             b')' => stack.push(PValue::Tuple(Vec::new())),
             b'(' => marks.push(stack.len()),
             0x8c => {
@@ -77,12 +77,12 @@ pub(super) fn parse_pickle(bytes: &[u8]) -> Result<PtContents> {
                 // LONG1: one-byte length, little-endian signed
                 let mut len = [0u8; 1];
                 read_exact(&mut cur, &mut len)?;
-                stack.push(PValue::Int(read_signed_long(&mut cur, len[0] as usize)?));
+                stack.push(read_signed_long(&mut cur, len[0] as usize)?);
             }
             0x8b => {
                 // LONG4: four-byte length
                 let len = read_u32(&mut cur)? as usize;
-                stack.push(PValue::Int(read_signed_long(&mut cur, len)?));
+                stack.push(read_signed_long(&mut cur, len)?);
             }
             0x85 => {
                 // TUPLE1
@@ -103,67 +103,67 @@ pub(super) fn parse_pickle(bytes: &[u8]) -> Result<PtContents> {
                 stack.push(PValue::Tuple(vec![a, b, c]));
             }
             b't' => {
-                let mark = marks.pop().ok_or_else(|| Error::ModelError {
-                    reason: "TUPLE opcode without MARK".into(),
-                })?;
-                let items = stack.split_off(mark);
+                let items = pop_to_mark(&mut stack, &mut marks, "TUPLE")?;
                 stack.push(PValue::Tuple(items));
             }
             b'l' => {
-                let mark = marks.pop().ok_or_else(|| Error::ModelError {
-                    reason: "LIST opcode without MARK".into(),
-                })?;
-                let items = stack.split_off(mark);
-                stack.push(PValue::List(items));
+                let items = pop_to_mark(&mut stack, &mut marks, "LIST")?;
+                stack.push(PValue::list(items));
             }
+            // SETITEMS
             b'u' => {
-                // SETITEMS: pop items from mark, set into dict below
-                let mark = marks.pop().ok_or_else(|| Error::ModelError {
-                    reason: "SETITEMS without MARK".into(),
-                })?;
-                let items = stack.split_off(mark);
-                let dict = stack.last_mut().ok_or_else(|| Error::ModelError {
-                    reason: "SETITEMS without dict on stack".into(),
-                })?;
+                let items = pop_to_mark(&mut stack, &mut marks, "SETITEMS")?;
                 let mut iter = items.into_iter();
-                if let PValue::Dict(entries) = dict {
-                    while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
-                        entries.push((k, v));
-                    }
-                } else {
-                    return Err(Error::ModelError {
-                        reason: "SETITEMS target is not a dict".into(),
-                    });
-                }
+                let pairs = std::iter::from_fn(|| Some((iter.next()?, iter.next()?)));
+                set_items(&stack, pairs)?;
             }
+            // SETITEM
             b's' => {
-                // SETITEM: single key-value
                 let v = pop(&mut stack)?;
                 let k = pop(&mut stack)?;
-                let dict = stack.last_mut().ok_or_else(|| Error::ModelError {
-                    reason: "SETITEM without dict on stack".into(),
-                })?;
-                if let PValue::Dict(entries) = dict {
-                    entries.push((k, v));
-                } else {
-                    return Err(Error::ModelError {
-                        reason: "SETITEM target is not a dict".into(),
-                    });
-                }
+                set_items(&stack, std::iter::once((k, v)))?;
             }
-            b'e' => {
-                // APPENDS: list extend from mark
-                let mark = marks.pop().ok_or_else(|| Error::ModelError {
-                    reason: "APPENDS without MARK".into(),
-                })?;
-                let items = stack.split_off(mark);
-                if let Some(PValue::List(l)) = stack.last_mut() {
-                    l.extend(items);
-                } else {
-                    return Err(Error::ModelError {
-                        reason: "APPENDS target is not a list".into(),
-                    });
+            // APPENDS, ADDITEMS
+            b'e' | 0x90 => {
+                let items = pop_to_mark(&mut stack, &mut marks, "APPENDS")?;
+                append(&stack, items)?;
+            }
+            // APPEND: how Python writes a list of one item.
+            b'a' => {
+                let item = pop(&mut stack)?;
+                append(&stack, vec![item])?;
+            }
+            // EMPTY_SET
+            0x8f => stack.push(PValue::list(Vec::new())),
+            // SHORT_BINBYTES, BINBYTES, BINBYTES8: no tensor or scalar is one.
+            b'C' | b'B' | 0x8e => {
+                let len = match op[0] {
+                    b'C' => {
+                        let mut len = [0u8; 1];
+                        read_exact(&mut cur, &mut len)?;
+                        usize::from(len[0])
+                    }
+                    b'B' => read_u32(&mut cur)? as usize,
+                    _ => usize::try_from(read_u64(&mut cur)?).unwrap_or(usize::MAX),
+                };
+                read_bytes(&mut cur, len)?;
+                stack.push(PValue::Opaque("builtins".into(), "bytes".into()));
+            }
+            // POP, POP_MARK
+            b'0' => {
+                pop(&mut stack)?;
+            }
+            b'1' => {
+                pop_to_mark(&mut stack, &mut marks, "POP_MARK")?;
+            }
+            // NEWOBJ, NEWOBJ_EX: an instance of a class the reader does not run.
+            0x81 | 0x92 => {
+                pop(&mut stack)?;
+                if op[0] == 0x92 {
+                    pop(&mut stack)?;
                 }
+                let class = pop(&mut stack)?;
+                stack.push(new_object(class)?);
             }
             b'c' => {
                 // GLOBAL: two newline-terminated strings (module, qualname)
@@ -201,12 +201,10 @@ pub(super) fn parse_pickle(bytes: &[u8]) -> Result<PtContents> {
                 let result = apply_reduce(func, args)?;
                 stack.push(result);
             }
+            // BUILD
             b'b' => {
-                // BUILD: state = pop; obj = top; obj.__setstate__(state).
-                // For tensors / dtype, the state is generally irrelevant or
-                // sets the requires_grad / backward_hooks — no-op for us.
-                let _state = pop(&mut stack)?;
-                // leave obj on stack
+                let state = pop(&mut stack)?;
+                build(&mut stack, state)?;
             }
             b'Q' => {
                 // BINPERSID: pop(pid) and push persistent_load(pid).
@@ -351,6 +349,35 @@ mod tests {
 
     /// A string whose declared length exceeds what the input holds is
     /// refused before any buffer of that size is allocated.
+    /// `{'a': [1], 'args': Namespace(lr=2), 'b': 3}` as Python writes it at
+    /// protocol 2. A one-item list is an APPEND, a Namespace a NEWOBJ.
+    #[test]
+    fn a_list_of_one_and_a_namespace_are_read() {
+        let mut p = b"\x80\x02}q\x00(X\x01\x00\x00\x00a]K\x01a".to_vec();
+        p.extend_from_slice(b"X\x04\x00\x00\x00argscargparse\nNamespace\n)\x81}");
+        p.extend_from_slice(b"X\x02\x00\x00\x00lrK\x02sbX\x01\x00\x00\x00bK\x03u.");
+        let scalars = parse_pickle(&p).unwrap().scalars;
+        assert_eq!(scalars.get("args.lr"), Some(&PtScalar::Int(2)));
+        assert_eq!(scalars.get("b"), Some(&PtScalar::Int(3)));
+    }
+
+    /// `d = {'x': 1}; {'a': d, 'b': d}`: the second use of `d` is a memo lookup
+    /// of a dict that was empty when it was memoized.
+    #[test]
+    fn a_dict_used_twice_keeps_its_items() {
+        let p = b"\x80\x02}q\x00(X\x01\x00\x00\x00a}q\x01X\x01\x00\x00\x00xK\x01s\
+                  X\x01\x00\x00\x00bh\x01u.";
+        let scalars = parse_pickle(p).unwrap().scalars;
+        assert_eq!(scalars.get("a.x"), Some(&PtScalar::Int(1)));
+        assert_eq!(scalars.get("b.x"), Some(&PtScalar::Int(1)));
+    }
+
+    #[test]
+    fn a_dict_that_holds_itself_is_an_error() {
+        let p = b"\x80\x02}q\x00X\x01\x00\x00\x00ah\x00s.";
+        assert!(parse_pickle(p).is_err());
+    }
+
     #[test]
     fn oversized_declared_string_is_an_error() {
         let mut p = vec![0x80, 2, b'X'];

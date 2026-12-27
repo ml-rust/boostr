@@ -16,6 +16,9 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - GGUF version 1 files load; their 32-bit lengths were read as 64-bit ones.
 - A negative integer in GGUF metadata is no longer read as a huge positive one.
 - A GGUF tensor with no elements loads as an empty tensor instead of dividing by zero.
+- PyTorch checkpoints that also hold a list of one item, a `Namespace`, a `defaultdict`, bytes, a set or a very large integer open instead of being refused.
+- A dict that a PyTorch checkpoint uses twice is no longer empty the second time, and tensors saved as `nn.Parameter` are no longer missing.
+- `uint8`, `int8` and `int16` tensors load from PyTorch checkpoints.
 
 ---
 

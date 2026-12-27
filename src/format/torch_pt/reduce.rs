@@ -70,9 +70,42 @@ pub(super) fn apply_reduce(func: PValue, args: Vec<PValue>) -> Result<PValue> {
                 storage_elem_size: dtype.size_in_bytes(),
             }))
         }
-        ("collections", "OrderedDict") => Ok(PValue::Dict(Vec::new())),
+        // `args[0]` is the tensor the `nn.Parameter` wraps.
+        ("torch._utils", "_rebuild_parameter" | "_rebuild_parameter_with_state") => {
+            args.into_iter().next().ok_or_else(|| Error::ModelError {
+                reason: format!("torch._utils.{name} without a tensor; the .pt file is malformed"),
+            })
+        }
+        ("collections", "OrderedDict" | "defaultdict") => Ok(PValue::dict()),
         _ => Ok(PValue::Opaque(module.to_string(), name.to_string())),
     }
+}
+
+/// An instance of `class`, made without running it.
+pub(super) fn new_object(class: PValue) -> Result<PValue> {
+    match class {
+        PValue::Global(module, name) => Ok(PValue::Opaque(module, name)),
+        other => Err(Error::ModelError {
+            reason: format!("NEWOBJ called on non-Global: {other:?}"),
+        }),
+    }
+}
+
+/// Give the object on top of the stack its pickled `state`.
+///
+/// An `argparse.Namespace` becomes the dict of its attributes, so that the
+/// arguments saved with a checkpoint can be read. Any other state is dropped.
+pub(super) fn build(stack: &mut [PValue], state: PValue) -> Result<()> {
+    let object = stack.last_mut().ok_or_else(|| Error::ModelError {
+        reason: "BUILD without an object on the stack".into(),
+    })?;
+    if let (PValue::Opaque(module, name), PValue::Dict(_)) = (&*object, &state)
+        && module == "argparse"
+        && name == "Namespace"
+    {
+        *object = state;
+    }
+    Ok(())
 }
 
 pub(super) fn resolve_persistent_id(pid: PValue) -> Result<PValue> {
@@ -142,6 +175,9 @@ pub(super) fn dtype_from_global(v: &PValue) -> Result<DType> {
         "BFloat16Storage" | "bfloat16" => Ok(DType::BF16),
         "LongStorage" | "int64" => Ok(DType::I64),
         "IntStorage" | "int32" => Ok(DType::I32),
+        "ShortStorage" | "int16" => Ok(DType::I16),
+        "CharStorage" | "int8" => Ok(DType::I8),
+        "ByteStorage" | "uint8" => Ok(DType::U8),
         "BoolStorage" | "bool" => Ok(DType::Bool),
         // `torch.save` writes a tensor's storage typed (`torch.HalfStorage`,
         // …). An `UntypedStorage` is a bare byte buffer with no element
@@ -177,7 +213,8 @@ pub(super) fn as_usize(v: &PValue) -> Result<usize> {
 
 pub(super) fn as_usize_tuple(v: &PValue) -> Result<Vec<usize>> {
     match v {
-        PValue::Tuple(items) | PValue::List(items) => items.iter().map(as_usize).collect(),
+        PValue::Tuple(items) => items.iter().map(as_usize).collect(),
+        PValue::List(items) => items.borrow().iter().map(as_usize).collect(),
         other => Err(Error::ModelError {
             reason: format!("expected shape tuple, got {other:?}"),
         }),
@@ -194,7 +231,7 @@ pub(super) fn finalize_root(root: PValue) -> Result<PtContents> {
         PValue::Dict(_) => {
             // Recursively flatten nested dicts. Kokoro's
             // `kokoro-v1_0.pth` is `{top: {module: {sub: tensor, …}}, …}`.
-            flatten_into("", &root, &mut raw, &mut raw_scalars);
+            flatten_into("", &root, 0, &mut raw, &mut raw_scalars)?;
             if raw.is_empty() && raw_scalars.is_empty() {
                 return Err(Error::ModelError {
                     reason: "dict contained no recognizable tensors or scalars".into(),
@@ -222,6 +259,9 @@ pub(super) fn finalize_root(root: PValue) -> Result<PtContents> {
     Ok(PtContents { tensors, scalars })
 }
 
+/// Deepest nesting of dicts that is flattened. A dict may hold itself.
+const MAX_DEPTH: usize = 64;
+
 fn strip_module_segments(key: &str) -> String {
     key.split('.')
         .filter(|seg| *seg != "module")
@@ -236,16 +276,22 @@ fn strip_module_segments(key: &str) -> String {
 fn flatten_into(
     prefix: &str,
     value: &PValue,
+    depth: usize,
     out: &mut HashMap<String, PtTensorMeta>,
     scalars: &mut HashMap<String, PtScalar>,
-) {
+) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(Error::ModelError {
+            reason: format!("dicts are nested deeper than {MAX_DEPTH}, at {prefix:?}"),
+        });
+    }
     let scalar = match value {
         PValue::Tensor(meta) => {
             out.insert(prefix.to_string(), meta.clone());
-            return;
+            return Ok(());
         }
         PValue::Dict(entries) => {
-            for (k, v) in entries {
+            for (k, v) in entries.borrow().iter() {
                 let key = match k {
                     PValue::Str(s) => s.as_str(),
                     _ => continue,
@@ -254,18 +300,19 @@ fn flatten_into(
                     "" => key.to_string(),
                     p => format!("{p}.{key}"),
                 };
-                flatten_into(&next_prefix, v, out, scalars);
+                flatten_into(&next_prefix, v, depth + 1, out, scalars)?;
             }
-            return;
+            return Ok(());
         }
         PValue::Bool(b) => PtScalar::Bool(*b),
         PValue::Int(i) => PtScalar::Int(*i),
         PValue::Float(f) => PtScalar::Float(*f),
         PValue::Str(s) => PtScalar::Str(s.clone()),
         // List/tuple/opaque values are ignored.
-        _ => return,
+        _ => return Ok(()),
     };
     if !prefix.is_empty() {
         scalars.insert(prefix.to_string(), scalar);
     }
+    Ok(())
 }

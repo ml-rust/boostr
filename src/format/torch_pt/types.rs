@@ -1,7 +1,9 @@
 //! Parsed metadata types shared between the pickle VM and the loaders.
 
 use numr::dtype::DType;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// Parsed tensor metadata extracted from `data.pkl`.
 #[derive(Debug, Clone)]
@@ -20,6 +22,10 @@ pub(super) struct PtTensorMeta {
     pub storage_elem_size: usize,
 }
 
+/// A list or dict. Pickle memoizes these while still empty and fills them
+/// later, so every reference to one must see the same items.
+pub(super) type Shared<T> = Rc<RefCell<Vec<T>>>;
+
 /// A value on the pickle VM stack.
 #[derive(Debug, Clone)]
 pub(super) enum PValue {
@@ -29,8 +35,8 @@ pub(super) enum PValue {
     Float(f64),
     Str(String),
     Tuple(Vec<PValue>),
-    List(Vec<PValue>),
-    Dict(Vec<(PValue, PValue)>),
+    List(Shared<PValue>),
+    Dict(Shared<(PValue, PValue)>),
     /// `(module, qualname)` reference to a Python callable; used to intercept
     /// `torch._utils._rebuild_tensor_v2`, dtype objects, etc.
     Global(String, String),
@@ -83,4 +89,16 @@ pub(super) struct PtContents {
     pub tensors: HashMap<String, PtTensorMeta>,
     /// The scalar leaves of a top-level dict, by the same dotted names.
     pub scalars: HashMap<String, PtScalar>,
+}
+
+impl PValue {
+    /// An empty dict.
+    pub(super) fn dict() -> Self {
+        Self::Dict(Shared::default())
+    }
+
+    /// A list of `items`.
+    pub(super) fn list(items: Vec<PValue>) -> Self {
+        Self::List(Rc::new(RefCell::new(items)))
+    }
 }

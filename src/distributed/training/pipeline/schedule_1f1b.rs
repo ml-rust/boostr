@@ -11,7 +11,7 @@ use super::stage::TrainablePipelineStage;
 use crate::error::{Error, Result};
 use numr::autograd::Var;
 use numr::dtype::DType;
-use numr::ops::{ShapeOps, TypeConversionOps};
+use numr::ops::{ShapeOps, TensorOps, TypeConversionOps};
 use numr::runtime::{Communicator, Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
@@ -71,7 +71,7 @@ impl<R: Runtime<DType = DType>> Schedule1F1B<R> {
         loss_fn: Option<&LossFn<'_, R>>,
     ) -> Result<PipelineOutput<R>>
     where
-        C: RuntimeClient<R> + ShapeOps<R> + TypeConversionOps<R>,
+        C: RuntimeClient<R> + ShapeOps<R> + TensorOps<R> + TypeConversionOps<R>,
     {
         let rank = self.pp_comm.rank();
         let world_size = self.pp_comm.world_size();
@@ -127,8 +127,8 @@ impl<R: Runtime<DType = DType>> Schedule1F1B<R> {
                         )?
                     };
 
-                    // Wrap in Var for autograd
-                    let input_var = Var::new(input_tensor, is_first);
+                    // Wrap in Var for autograd; non-first stages need input grads to pass backward.
+                    let input_var = Var::new(input_tensor, !is_first);
                     let output_var = self.stage.forward(input_var)?;
 
                     if is_last {
@@ -274,11 +274,7 @@ mod tests {
 
         // Single device: rank 0 is both first and last
         let loss_fn = |output: &Var<CpuRuntime>| -> Result<Var<CpuRuntime>> {
-            // Sum as scalar loss
-            let data = output.tensor().to_vec::<f32>();
-            let sum: f32 = data.iter().sum();
-            let loss_t = Tensor::from_slice(&[sum], &[1], output.tensor().device())?;
-            Ok(Var::new(loss_t, false))
+            Ok(numr::autograd::var_sum(output, &[0], false, &_client)?)
         };
 
         let result = schedule

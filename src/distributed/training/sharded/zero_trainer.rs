@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::distributed::grad_sync::all_reduce_grads;
 use crate::distributed::zero::ZeroStage1;
 use crate::distributed::zero_trainer_base::{ZeroTrainerBase, adamw_config_from_training};
 use crate::error::Result;
@@ -70,9 +69,11 @@ impl<R: Runtime<DType = DType>> ZeroTrainer<R> {
             + TypeConversionOps<R>
             + FusedOptimizerOps<R>,
     {
-        // Stage 1: allreduce grads before accumulation
+        // Stage 1: allreduce grads in deterministic param_owners order before accumulation
         let mut synced_grads = grads;
-        all_reduce_grads(self.base.comm.as_ref(), client, &mut synced_grads)?;
+        self.base
+            .zero_optimizer
+            .all_reduce_ordered_grads(client, params, &mut synced_grads)?;
 
         let mut averaged_grads =
             match self

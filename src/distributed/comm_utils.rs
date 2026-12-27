@@ -158,13 +158,18 @@ pub fn reduce_scatter_tensor<R: Runtime<DType = DType>>(
     Ok(())
 }
 
+/// Fixed metadata header length in `u64` words: up to 8 dims + ndim + dtype.
+/// Both send and recv always transfer this exact count so strict collectives
+/// (NCCL, MPI, nexar) never mismatch on header size.
+const METADATA_HEADER_LEN: usize = 10;
+
 /// Send a tensor with shape metadata, then receive one on the other end.
 ///
 /// Protocol:
-/// 1. Send header: `[ndim, dim0, dim1, ..., dtype_id]` as u64 array
-/// 2. Send tensor data
+/// 1. Send fixed-size header (`METADATA_HEADER_LEN` `u64`s): `[ndim, dim0, ..., dtype_id, 0, ...]`
+/// 2. Send tensor data on `tag + 1`
 ///
-/// Use `recv_tensor` on the receiving end to match this protocol.
+/// Use `recv_tensor_with_metadata` on the receiving end to match this protocol.
 pub fn send_tensor_with_metadata<R: Runtime<DType = DType>>(
     comm: &dyn Communicator,
     tensor: &Tensor<R>,
@@ -179,24 +184,33 @@ pub fn send_tensor_with_metadata<R: Runtime<DType = DType>>(
 
     let shape = tensor.shape();
     let ndim = shape.len();
+    if ndim == 0 || ndim + 2 > METADATA_HEADER_LEN {
+        return Err(Error::DistributedError {
+            reason: format!("invalid ndim {ndim} in send header (must be 1..=8 dims)"),
+        });
+    }
     let dtype = tensor.dtype();
 
-    // Build header: [ndim, shape[0], shape[1], ..., dtype_as_u64]
-    let mut header: Vec<u64> = Vec::with_capacity(ndim + 2);
-    header.push(ndim as u64);
-    for &d in shape {
-        header.push(d as u64);
+    // Build fixed-size header: [ndim, shape[0], shape[1], ..., dtype_as_u64, 0...]
+    let mut header = [0u64; METADATA_HEADER_LEN];
+    header[0] = ndim as u64;
+    for (i, &d) in shape.iter().enumerate() {
+        header[i + 1] = d as u64;
     }
-    header.push(dtype_to_u64(dtype));
+    header[ndim + 1] = dtype_to_u64(dtype);
 
-    let header_count = header.len();
-
-    // Send header as raw u64 array
+    // Send fixed-size header as raw u64 array
     unsafe {
-        comm.send(header.as_ptr() as u64, header_count, DType::U64, dest, tag)
-            .map_err(|e| Error::DistributedError {
-                reason: format!("send header to rank {dest} failed: {e}"),
-            })?;
+        comm.send(
+            header.as_ptr() as u64,
+            METADATA_HEADER_LEN,
+            DType::U64,
+            dest,
+            tag,
+        )
+        .map_err(|e| Error::DistributedError {
+            reason: format!("send header to rank {dest} failed: {e}"),
+        })?;
     }
 
     comm.sync().map_err(|e| Error::DistributedError {
@@ -235,15 +249,13 @@ pub fn recv_tensor_with_metadata<R: Runtime<DType = DType>>(
     tag: u32,
     device: &R::Device,
 ) -> Result<Tensor<R>> {
-    // Max supported: 8 dimensions + ndim + dtype = 10 u64s
-    const MAX_HEADER: usize = 10;
-    let mut header_buf = [0u64; MAX_HEADER];
+    // Fixed-size header: matches send_tensor_with_metadata exactly.
+    let mut header_buf = [0u64; METADATA_HEADER_LEN];
 
-    // Receive header — we don't know exact size, so receive max and parse
     unsafe {
         comm.recv(
             header_buf.as_mut_ptr() as u64,
-            MAX_HEADER,
+            METADATA_HEADER_LEN,
             DType::U64,
             src,
             tag,
@@ -258,7 +270,7 @@ pub fn recv_tensor_with_metadata<R: Runtime<DType = DType>>(
     })?;
 
     let ndim = header_buf[0] as usize;
-    if ndim == 0 || ndim + 2 > MAX_HEADER {
+    if ndim == 0 || ndim + 2 > METADATA_HEADER_LEN {
         return Err(Error::DistributedError {
             reason: format!("invalid ndim {ndim} in recv header (max 8 dims)"),
         });

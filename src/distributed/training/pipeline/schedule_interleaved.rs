@@ -14,7 +14,7 @@ use super::stage::TrainablePipelineStage;
 use crate::error::{Error, Result};
 use numr::autograd::Var;
 use numr::dtype::DType;
-use numr::ops::{ShapeOps, TypeConversionOps};
+use numr::ops::{ShapeOps, TensorOps, TypeConversionOps};
 use numr::runtime::{Communicator, Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
@@ -67,7 +67,7 @@ impl<R: Runtime<DType = DType>> ScheduleInterleaved1F1B<R> {
         loss_fn: Option<&super::schedule_1f1b::LossFn<'_, R>>,
     ) -> Result<PipelineOutput<R>>
     where
-        C: RuntimeClient<R> + ShapeOps<R> + TypeConversionOps<R>,
+        C: RuntimeClient<R> + ShapeOps<R> + TensorOps<R> + TypeConversionOps<R>,
     {
         let rank = self.pp_comm.rank();
         let world_size = self.pp_comm.world_size().max(1);
@@ -126,12 +126,16 @@ impl<R: Runtime<DType = DType>> ScheduleInterleaved1F1B<R> {
             let prev_rank_id = prev_logical.map(|l| l % world_size);
             let next_rank_id = next_logical.map(|l| l % world_size);
 
-            // Base tag to avoid collision across virtual stages
-            let base_tag = u32::try_from(v_idx * self.num_micro_batches * 4).map_err(|_| {
-                Error::DistributedError {
-                    reason: "tag overflow".to_string(),
-                }
-            })?;
+            // Tag keyed by the logical stage edge so wraparound ranks agree.
+            let edge_tag = |stage: usize| -> Result<u32> {
+                stage
+                    .checked_mul(self.num_micro_batches)
+                    .and_then(|v| v.checked_mul(4))
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| Error::DistributedError {
+                        reason: "tag overflow".to_string(),
+                    })
+            };
 
             match *action {
                 PipelineAction::Forward(mb_id) => {
@@ -153,6 +157,9 @@ impl<R: Runtime<DType = DType>> ScheduleInterleaved1F1B<R> {
                                 ),
                             })?
                     } else {
+                        let prev_l = prev_logical.ok_or_else(|| Error::DistributedError {
+                            reason: "no previous stage for recv".to_string(),
+                        })?;
                         let src = prev_rank_id.ok_or_else(|| Error::DistributedError {
                             reason: "no previous stage for recv".to_string(),
                         })?;
@@ -161,12 +168,12 @@ impl<R: Runtime<DType = DType>> ScheduleInterleaved1F1B<R> {
                             src,
                             mb_id,
                             false,
-                            base_tag,
+                            edge_tag(prev_l)?,
                             &self.device,
                         )?
                     };
 
-                    let input_var = Var::new(input_tensor, is_first_logical);
+                    let input_var = Var::new(input_tensor, !is_first_logical);
                     let output_var = self.stages[v_idx].forward(input_var)?;
 
                     if is_last_logical {
@@ -185,7 +192,7 @@ impl<R: Runtime<DType = DType>> ScheduleInterleaved1F1B<R> {
                             dest,
                             mb_id,
                             false,
-                            base_tag,
+                            edge_tag(logical_stage)?,
                         )?;
                     }
                 }
@@ -218,7 +225,7 @@ impl<R: Runtime<DType = DType>> ScheduleInterleaved1F1B<R> {
                             src,
                             mb_id,
                             true,
-                            base_tag,
+                            edge_tag(logical_stage)?,
                             &self.device,
                         )?
                     };
@@ -230,6 +237,9 @@ impl<R: Runtime<DType = DType>> ScheduleInterleaved1F1B<R> {
                     } else if prev_is_local {
                         local_buffers.insert((logical_stage, mb_id, true), input_grad);
                     } else {
+                        let prev_l = prev_logical.ok_or_else(|| Error::DistributedError {
+                            reason: "no prev stage for backward send".to_string(),
+                        })?;
                         let dest = prev_rank_id.ok_or_else(|| Error::DistributedError {
                             reason: "no prev stage for backward send".to_string(),
                         })?;
@@ -239,7 +249,7 @@ impl<R: Runtime<DType = DType>> ScheduleInterleaved1F1B<R> {
                             dest,
                             mb_id,
                             true,
-                            base_tag,
+                            edge_tag(prev_l)?,
                         )?;
                     }
                 }
@@ -309,7 +319,7 @@ mod tests {
         let mb1 = Tensor::<CpuRuntime>::from_slice(&[2.0f32], &[1], &device).unwrap();
 
         let loss_fn = |output: &Var<CpuRuntime>| -> Result<Var<CpuRuntime>> {
-            Ok(Var::new(output.tensor().clone(), false))
+            Ok(numr::autograd::var_sum(output, &[0], false, &client)?)
         };
 
         let result = schedule

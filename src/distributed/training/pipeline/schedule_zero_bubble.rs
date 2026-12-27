@@ -15,7 +15,7 @@ use super::stage::{TrainablePipelineStage, ZeroBubbleStage};
 use crate::error::{Error, Result};
 use numr::autograd::Var;
 use numr::dtype::DType;
-use numr::ops::{ShapeOps, TypeConversionOps};
+use numr::ops::{ShapeOps, TensorOps, TypeConversionOps};
 use numr::runtime::{Communicator, Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
@@ -61,7 +61,7 @@ impl<R: Runtime<DType = DType>> ScheduleZeroBubble<R> {
         loss_fn: Option<&super::schedule_1f1b::LossFn<'_, R>>,
     ) -> Result<PipelineOutput<R>>
     where
-        C: RuntimeClient<R> + ShapeOps<R> + TypeConversionOps<R>,
+        C: RuntimeClient<R> + ShapeOps<R> + TensorOps<R> + TypeConversionOps<R>,
     {
         let rank = self.pp_comm.rank();
         let world_size = self.pp_comm.world_size().max(1);
@@ -112,7 +112,7 @@ impl<R: Runtime<DType = DType>> ScheduleZeroBubble<R> {
                         )?
                     };
 
-                    let input_var = Var::new(input_tensor, is_first);
+                    let input_var = Var::new(input_tensor, !is_first);
                     let output_var = self.stage.forward(input_var)?;
 
                     if is_last {
@@ -281,7 +281,7 @@ mod tests {
         let mb1 = Tensor::<CpuRuntime>::from_slice(&[2.0f32], &[1], &device).unwrap();
 
         let loss_fn = |output: &Var<CpuRuntime>| -> Result<Var<CpuRuntime>> {
-            Ok(Var::new(output.tensor().clone(), false))
+            Ok(numr::autograd::var_sum(output, &[0], false, &client)?)
         };
 
         let result = schedule

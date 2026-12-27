@@ -13,7 +13,7 @@ use crate::optimizer::Optimizer;
 use crate::optimizer::adamw::{AdamW, AdamWConfig};
 use numr::autograd::GradStore;
 use numr::dtype::DType;
-use numr::ops::{BinaryOps, ScalarOps, UnaryOps};
+use numr::ops::{BinaryOps, ScalarOps, TensorOps, UnaryOps};
 
 use crate::ops::FusedOptimizerOps;
 use numr::runtime::{Communicator, ReduceOp, Runtime, RuntimeClient};
@@ -91,6 +91,12 @@ impl<R: Runtime<DType = DType>> FusedDistributedOptimizer<R> {
 
     /// Perform one fused optimization step.
     ///
+    /// # Warning: single process only
+    ///
+    /// This method collects `params.keys()` in `HashMap` order, which differs
+    /// across ranks and can hang or misorder collectives. For multi-rank
+    /// training use [`Self::step_ordered`].
+    ///
     /// All-reduces gradients across ranks and applies AdamW in a pipelined fashion.
     /// Parameters without gradients are skipped entirely.
     /// The AdamW timestep advances by one per call, whatever the bucket count.
@@ -166,6 +172,67 @@ impl<R: Runtime<DType = DType>> FusedDistributedOptimizer<R> {
             .step_partial(client, params, &last_grad_store)?;
 
         Ok(())
+    }
+
+    /// Perform one fused optimization step in deterministic `param_ids` order.
+    ///
+    /// Every rank must pass the same parameters in the same order. Uses
+    /// [`super::ordered::all_reduce_flat_sum_bucketed`] so collectives never
+    /// depend on `HashMap` iteration order or process-local `TensorId`s.
+    pub fn step_ordered<C>(
+        &mut self,
+        client: &C,
+        params: &mut HashMap<TensorId, Tensor<R>>,
+        grads: &mut GradStore<R>,
+        param_ids: &[TensorId],
+    ) -> Result<()>
+    where
+        C: RuntimeClient<R>
+            + TensorOps<R>
+            + BinaryOps<R>
+            + UnaryOps<R>
+            + ScalarOps<R>
+            + FusedOptimizerOps<R>,
+    {
+        let world_size = self.comm.world_size();
+        if world_size <= 1 {
+            return self.optimizer.step(client, params, grads);
+        }
+
+        let ordered: Vec<(TensorId, &[usize])> = param_ids
+            .iter()
+            .filter_map(|id| params.get(id).map(|t| (*id, t.shape())))
+            .collect();
+        if ordered.is_empty() {
+            return Ok(());
+        }
+
+        let mut extras: [f64; 0] = [];
+        super::ordered::all_reduce_flat_sum_bucketed(
+            self.comm.as_ref(),
+            client,
+            grads,
+            &ordered,
+            &mut extras,
+            self.bucket_size_bytes,
+        )?;
+
+        let scale = 1.0 / world_size as f64;
+        for &(id, _) in &ordered {
+            if let Some(grad) = grads.get(id) {
+                let scaled = client.mul_scalar(grad, scale)?;
+                grads.insert(id, scaled);
+            }
+        }
+
+        self.optimizer.begin_step();
+        let store = self.extract_bucket_grads(
+            &Bucket {
+                param_ids: ordered.iter().map(|(id, _)| *id).collect(),
+            },
+            grads,
+        );
+        self.optimizer.step_partial(client, params, &store)
     }
 
     fn build_buckets(&self, param_ids: &[TensorId], grads: &GradStore<R>) -> Vec<Bucket> {

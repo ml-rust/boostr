@@ -68,6 +68,19 @@ impl<R: Runtime<DType = DType>> ZeroStage1<R> {
 
         Ok(())
     }
+
+    pub(crate) fn all_reduce_ordered_grads<C>(
+        &self,
+        client: &C,
+        params: &HashMap<TensorId, Tensor<R>>,
+        grads: &mut GradStore<R>,
+    ) -> Result<()>
+    where
+        C: RuntimeClient<R> + ScalarOps<R>,
+    {
+        self.base
+            .all_reduce_ordered_grads(client, params, grads, "ZeRO Stage 1")
+    }
 }
 
 crate::distributed::zero_base::impl_zero_optimizer!(ZeroStage1);

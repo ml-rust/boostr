@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::distributed::grad_sync::all_reduce_grads;
 use crate::distributed::zero_base::ZeroOptimizerBase;
 use crate::error::Result;
 use crate::optimizer::AdamWConfig;
@@ -67,8 +66,9 @@ impl<R: Runtime<DType = DType>> ZeroStage2<R> {
             return self.base.optimizer.step(client, params, grads);
         }
 
-        // Step 1: Allreduce gradients across all ranks
-        all_reduce_grads(self.base.comm.as_ref(), client, grads)?;
+        // Step 1: Allreduce gradients in deterministic param_owners order
+        self.base
+            .all_reduce_ordered_grads(client, params, grads, "ZeRO Stage 2")?;
 
         // Step 2: Filter grads to only owned params, free non-owned gradient memory
         let owned_grads = self.base.filter_to_owned(grads);

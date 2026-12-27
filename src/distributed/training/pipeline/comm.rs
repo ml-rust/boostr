@@ -3,25 +3,32 @@
 //! Wraps `comm_utils::send_tensor_with_metadata` / `recv_tensor_with_metadata`
 //! with a tag scheme that distinguishes forward vs backward and micro-batch IDs.
 //!
-//! Tag scheme: `mb_id * 2` for forward activations, `mb_id * 2 + 1` for backward gradients.
+//! Tag scheme: 4 tags per micro-batch so metadata headers (`tag`) and data (`tag + 1`)
+//! never collide:
+//! - `base + mb_id * 4`: forward header
+//! - `base + mb_id * 4 + 1`: forward data
+//! - `base + mb_id * 4 + 2`: backward header
+//! - `base + mb_id * 4 + 3`: backward data
 
 use crate::distributed::comm_utils::{recv_tensor_with_metadata, send_tensor_with_metadata};
 use crate::error::{Error, Result};
+use numr::autograd::{Var, backward_wrt};
 use numr::dtype::DType;
-use numr::ops::TypeConversionOps;
-use numr::runtime::{Communicator, Runtime};
+use numr::ops::{TensorOps, TypeConversionOps};
+use numr::runtime::{Communicator, Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
 /// Compute the communication tag for a micro-batch activation transfer.
 ///
-/// Forward: `base + mb_id * 2`, Backward: `base + mb_id * 2 + 1`.
+/// Forward header: `base + mb_id * 4` (data on `+ 1`).
+/// Backward header: `base + mb_id * 4 + 2` (data on `+ 3`).
 /// `base` allows interleaved schedules with virtual stages to avoid tag collisions.
 fn activation_tag(mb_id: usize, is_backward: bool, base: u32) -> Result<u32> {
     let offset = mb_id
-        .checked_mul(2)
+        .checked_mul(4)
         .and_then(|v| {
             if is_backward {
-                v.checked_add(1)
+                v.checked_add(2)
             } else {
                 Some(v)
             }
@@ -91,25 +98,23 @@ pub fn recv_activation_tagged<R: Runtime<DType = DType>>(
     recv_tensor_with_metadata::<R>(comm, src, tag, device)
 }
 
-/// Compute loss on the last pipeline stage and return the output gradient (ones tensor).
+/// Compute loss on the last pipeline stage and return `d(loss)/d(output)`.
 ///
-/// Extracts the saved forward output for `mb_id`, applies `loss_fn`, records the
-/// scalar loss value, and returns a ones tensor as the initial gradient.
-///
-/// The loss carries the stage's compute dtype. It is cast to F32 before the
-/// host readback, and the seed gradient is built at the loss's own dtype: a
-/// fixed F32 seed would mismatch a BF16/F16 loss on the first backward op.
+/// Extracts the saved forward output for `mb_id`, evaluates `loss_fn` on a
+/// detached leaf carrying `output`'s tensor, records the scalar loss value,
+/// and backpropagates only through `loss_fn` so `stage.backward` receives the
+/// true gradient w.r.t. its output tensor.
 pub(super) fn compute_loss_grad<R, C>(
     client: &C,
-    forward_output: &mut Option<numr::autograd::Var<R>>,
+    forward_output: &mut Option<Var<R>>,
     mb_id: usize,
     loss_fn: Option<&super::schedule_1f1b::LossFn<'_, R>>,
     losses: &mut Vec<f64>,
-    device: &R::Device,
+    _device: &R::Device,
 ) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    C: TypeConversionOps<R>,
+    C: RuntimeClient<R> + TensorOps<R> + TypeConversionOps<R>,
 {
     let output = forward_output
         .take()
@@ -121,16 +126,19 @@ where
         reason: "last stage requires loss_fn".to_string(),
     })?;
 
-    let loss_var = loss_fn(&output)?;
+    let leaf = Var::new(output.tensor().clone(), true);
+    let loss_var = loss_fn(&leaf)?;
     if let Ok(v) = crate::readback::scalar_f32(client, loss_var.tensor()) {
         losses.push(v as f64);
     }
 
-    Ok(Tensor::<R>::ones(
-        loss_var.tensor().shape(),
-        loss_var.tensor().dtype(),
-        device,
-    )?)
+    let grads = backward_wrt(&loss_var, &[leaf.id()], client)?;
+    grads
+        .get(leaf.id())
+        .cloned()
+        .ok_or_else(|| Error::DistributedError {
+            reason: format!("loss_fn produced no gradient w.r.t. output for micro-batch {mb_id}"),
+        })
 }
 
 #[cfg(test)]
@@ -140,20 +148,20 @@ mod tests {
     #[test]
     fn test_activation_tag_forward() {
         assert_eq!(activation_tag(0, false, 0).unwrap(), 0);
-        assert_eq!(activation_tag(1, false, 0).unwrap(), 2);
-        assert_eq!(activation_tag(3, false, 0).unwrap(), 6);
+        assert_eq!(activation_tag(1, false, 0).unwrap(), 4);
+        assert_eq!(activation_tag(3, false, 0).unwrap(), 12);
     }
 
     #[test]
     fn test_activation_tag_backward() {
-        assert_eq!(activation_tag(0, true, 0).unwrap(), 1);
-        assert_eq!(activation_tag(1, true, 0).unwrap(), 3);
-        assert_eq!(activation_tag(3, true, 0).unwrap(), 7);
+        assert_eq!(activation_tag(0, true, 0).unwrap(), 2);
+        assert_eq!(activation_tag(1, true, 0).unwrap(), 6);
+        assert_eq!(activation_tag(3, true, 0).unwrap(), 14);
     }
 
     #[test]
     fn test_activation_tag_with_base() {
         assert_eq!(activation_tag(0, false, 100).unwrap(), 100);
-        assert_eq!(activation_tag(1, true, 100).unwrap(), 103);
+        assert_eq!(activation_tag(1, true, 100).unwrap(), 106);
     }
 }

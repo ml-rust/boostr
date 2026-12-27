@@ -17,7 +17,8 @@ use crate::ops::FusedOptimizerOps;
 use numr::runtime::{Communicator, Runtime, RuntimeClient};
 use numr::tensor::{Tensor, TensorId};
 
-use crate::distributed::comm_utils::broadcast_tensor;
+use crate::distributed::comm_utils::{all_reduce_tensor, broadcast_tensor};
+use numr::runtime::ReduceOp;
 
 /// Common interface for all ZeRO optimizer stages (Stage 1, 2, and 3).
 ///
@@ -99,6 +100,9 @@ pub(crate) struct ZeroOptimizerBase<R: Runtime> {
 
 impl<R: Runtime<DType = DType>> ZeroOptimizerBase<R> {
     /// Create a new base with round-robin parameter assignment.
+    ///
+    /// Preserves the caller's `param_ids` order so all ranks agree on ownership
+    /// and collective order. Never sort by `TensorId::raw()`, which is process-local.
     pub(crate) fn new(
         config: AdamWConfig,
         comm: Arc<dyn Communicator>,
@@ -107,13 +111,10 @@ impl<R: Runtime<DType = DType>> ZeroOptimizerBase<R> {
         let rank = comm.rank();
         let world_size = comm.world_size();
 
-        let mut sorted_ids: Vec<TensorId> = param_ids.to_vec();
-        sorted_ids.sort_by_key(|id| id.raw());
-
         let mut owned_params = HashSet::new();
-        let mut param_owners = Vec::with_capacity(sorted_ids.len());
+        let mut param_owners = Vec::with_capacity(param_ids.len());
 
-        for (i, &id) in sorted_ids.iter().enumerate() {
+        for (i, &id) in param_ids.iter().enumerate() {
             let owner = i % world_size;
             param_owners.push((id, owner));
             if owner == rank {
@@ -164,6 +165,54 @@ impl<R: Runtime<DType = DType>> ZeroOptimizerBase<R> {
         for (id, tensor) in owned_map {
             params.insert(id, tensor);
         }
+    }
+
+    /// All-reduce and average gradients in deterministic `param_owners` order.
+    ///
+    /// Inserts a zero gradient for any registered parameter missing from `grads`
+    /// on this rank so every rank issues the exact same sequence of collectives.
+    pub(crate) fn all_reduce_ordered_grads<C>(
+        &self,
+        client: &C,
+        params: &HashMap<TensorId, Tensor<R>>,
+        grads: &mut GradStore<R>,
+        stage_name: &str,
+    ) -> Result<()>
+    where
+        C: RuntimeClient<R> + ScalarOps<R>,
+    {
+        if self.world_size <= 1 {
+            return Ok(());
+        }
+
+        let mut reduced_ids = Vec::with_capacity(self.param_owners.len());
+        for &(id, _) in &self.param_owners {
+            if grads.get(id).is_none()
+                && let Some(param) = params.get(&id)
+            {
+                let zero = Tensor::<R>::zeros(param.shape(), param.dtype(), param.device())?;
+                grads.insert(id, zero);
+            }
+            if let Some(grad) = grads.get(id) {
+                all_reduce_tensor(self.comm.as_ref(), grad, ReduceOp::Sum)?;
+                reduced_ids.push(id);
+            }
+        }
+
+        self.comm.sync().map_err(|e| Error::DistributedError {
+            reason: format!("sync after {stage_name} all_reduce failed: {e}"),
+        })?;
+
+        let scale = 1.0 / self.world_size as f64;
+        for id in reduced_ids {
+            let grad = grads.get(id).ok_or_else(|| Error::DistributedError {
+                reason: format!("gradient disappeared during {stage_name} averaging"),
+            })?;
+            let scaled = client.mul_scalar(grad, scale)?;
+            grads.insert(id, scaled);
+        }
+
+        Ok(())
     }
 
     /// Broadcast updated params from each owner to all ranks, then sync.

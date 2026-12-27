@@ -13,7 +13,7 @@ use crate::trainer::SimpleTrainer;
 use crate::trainer::config::{TrainingConfig, TrainingMetrics};
 use numr::autograd::GradStore;
 use numr::dtype::DType;
-use numr::ops::{BinaryOps, ReduceOps, ScalarOps, TypeConversionOps, UnaryOps};
+use numr::ops::{BinaryOps, ReduceOps, ScalarOps, TensorOps, TypeConversionOps, UnaryOps};
 use numr::runtime::Communicator;
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::{Tensor, TensorId};
@@ -69,6 +69,13 @@ impl<R: Runtime<DType = DType>> DistributedTrainer<R> {
     /// across ranks before clipping and the optimizer step.
     ///
     /// Returns `None` if still accumulating, `Some(metrics)` after a full step.
+    /// Run one distributed step.
+    ///
+    /// # Warning: single process only
+    ///
+    /// Calls `all_reduce_grads`, which walks `GradStore` in `HashMap` order and
+    /// can hang or misorder collectives across ranks. For multi-rank training
+    /// use [`Self::step_ordered`].
     pub fn step<C>(
         &mut self,
         client: &C,
@@ -106,6 +113,55 @@ impl<R: Runtime<DType = DType>> DistributedTrainer<R> {
 
         let mut synced_grads = grads;
         all_reduce_grads(self.comm.as_ref(), client, &mut synced_grads)?;
+
+        self.inner.step(client, params, synced_grads, loss_value)
+    }
+
+    /// Run one distributed step in deterministic `param_ids` order.
+    ///
+    /// Every rank must pass the same parameters in the same order. Uses
+    /// [`super::ordered::all_reduce_flat_sum`] and averages by `world_size`.
+    pub fn step_ordered<C>(
+        &mut self,
+        client: &C,
+        params: &mut HashMap<TensorId, Tensor<R>>,
+        grads: GradStore<R>,
+        loss_value: f64,
+        param_ids: &[TensorId],
+    ) -> Result<Option<TrainingMetrics>>
+    where
+        C: RuntimeClient<R>
+            + TensorOps<R>
+            + BinaryOps<R>
+            + UnaryOps<R>
+            + ScalarOps<R>
+            + ReduceOps<R>
+            + TypeConversionOps<R>
+            + FusedOptimizerOps<R>,
+    {
+        let mut synced_grads = grads;
+        let world_size = self.comm.world_size();
+        if world_size > 1 {
+            let ordered: Vec<(TensorId, &[usize])> = param_ids
+                .iter()
+                .filter_map(|id| params.get(id).map(|t| (*id, t.shape())))
+                .collect();
+            let mut extras: [f64; 0] = [];
+            super::ordered::all_reduce_flat_sum(
+                self.comm.as_ref(),
+                client,
+                &mut synced_grads,
+                &ordered,
+                &mut extras,
+            )?;
+            let scale = 1.0 / world_size as f64;
+            for &(id, _) in &ordered {
+                if let Some(grad) = synced_grads.get(id) {
+                    let scaled = client.mul_scalar(grad, scale)?;
+                    synced_grads.insert(id, scaled);
+                }
+            }
+        }
 
         self.inner.step(client, params, synced_grads, loss_value)
     }

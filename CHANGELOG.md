@@ -7,28 +7,37 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [Unreleased]
+## [0.16.0] - 2026-12-27
+
+### Breaking
+
+- WebGPU support now requires wgpu 31 and numr 2.0.
+- Structured JSON schema options add a maximum indent field, so callers constructing the struct directly must set it.
 
 ### Changed
 
-- The `wgpu` feature uses wgpu 31 and needs the next numr release.
+- Single-token CUDA matrix multiplication for five-bit weights on older GPUs uses a block-oriented kernel.
 - The gated delta net runs short sequences faster on the CPU.
+- Runtime dependencies and release automation actions are updated to newer versions.
 
 ### Fixed
 
-- Attention, state space, cache, position and optimizer kernels refuse tensors of the wrong shape or dtype, where they could read or write outside them.
-- Fused optimizers, KV caches and state space kernels accept transposed and sliced tensors, where they read the wrong elements.
-- Attention over a single token returns the right answer for a sliced or transposed input.
-- GPTQ calibration quantizes against the range of the weights it is given, which makes its result more accurate.
-- Empty batches, token ids outside the vocabulary and page tables outside the cache return an error instead of ending the process.
-- Opening a SafeTensors file refuses a tensor whose data does not match its shape; loading one could read memory outside the tensor.
-- A damaged GGUF file returns an error instead of ending the process or asking for far more memory than the file holds.
-- GGUF version 1 files load; their 32-bit lengths were read as 64-bit ones.
-- A negative integer in GGUF metadata is no longer read as a huge positive one.
-- A GGUF tensor with no elements loads as an empty tensor instead of dividing by zero.
-- PyTorch checkpoints that also hold a list of one item, a `Namespace`, a `defaultdict`, bytes, a set or a very large integer open instead of being refused.
-- A dict that a PyTorch checkpoint uses twice is no longer empty the second time, and tensors saved as `nn.Parameter` are no longer missing.
-- `uint8`, `int8` and `int16` tensors load from PyTorch checkpoints.
+- Attention, state space, cache, position, and optimizer kernels refuse tensors with mismatched shapes or data types instead of reading or writing outside their bounds.
+- Fused optimizers, key-value caches, and state space kernels accept transposed and sliced views without reading wrong elements.
+- Single-token attention returns accurate results for sliced and transposed inputs.
+- Post-training calibration quantizes weights against their true value range for better accuracy.
+- Empty batches, out-of-range token identifiers, and invalid cache page tables return an error instead of aborting.
+- Key-value cache writes reject mismatched data types, integer overflow, and empty launches cleanly on CUDA and WebGPU.
+- Opening a SafeTensors file rejects tensors whose byte count disagrees with their shape and data type.
+- Damaged GGUF files return an error instead of aborting or requesting excessive memory.
+- GGUF version 1 files load properly using their 32-bit length fields.
+- Negative integers in GGUF metadata are no longer interpreted as large unsigned values.
+- Empty GGUF tensors load without dividing by zero.
+- PyTorch checkpoints load cleanly when they include single-item lists, argument namespaces, default dictionaries, byte strings, sets, or very large integers.
+- Dictionaries reused within a PyTorch checkpoint keep their contents, and wrapped parameter tensors remain readable.
+- Signed 8-bit, unsigned 8-bit, and signed 16-bit integer tensors load from PyTorch checkpoints.
+- JSON schema grammars allow indented whitespace between tokens without widening outer padding.
+- CUDA compiler lookup on Windows searches for the executable suffix under the configured CUDA path.
 
 ---
 

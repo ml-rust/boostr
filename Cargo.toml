@@ -1,6 +1,6 @@
 [package]
 name = "boostr"
-version = "0.16.1"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.95"
 description = "ML framework for Rust on numr: build LLM apps, run inference and train models, with attention, quantization, model architectures and distributed training"
@@ -31,7 +31,7 @@ exclude = [
 bench = false
 
 [dependencies]
-numr = "2.1"
+numr = "3.0"
 half = { version = "2", features = ["bytemuck"] }
 thiserror = "2.0"
 serde = { version = "1", features = ["derive"] }
@@ -58,7 +58,7 @@ wgpu = { version = "31.0", optional = true }
 bytemuck = { version = "1.25", features = ["derive"] }
 
 # Optional: Distributed inference (nexar transport)
-nexar = { version = "0.2", optional = true }
+nexar = { version = "0.3", optional = true }
 anyhow = { version = "1", optional = true }
 # Router event channels, cancel and shutdown listeners, blocking forward calls.
 tokio = { version = "1", optional = true, default-features = false, features = ["macros", "rt", "sync", "time"] }

@@ -9,6 +9,13 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-28
+
+### Breaking
+
+- Numerical runtime support now requires numr 3.0.
+- Distributed inference transport now requires nexar 0.3 and wire protocol version 3, so update every node in a cluster together.
+
 ## [0.16.1] - 2026-12-27
 
 ### Added

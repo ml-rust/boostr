@@ -183,14 +183,3 @@ pub fn load_voice_pack<R: Runtime<DType = DType>>(
     }
     Ok(tensor)
 }
-
-/// Deprecated legacy alias — kept so existing callers still compile. Prefer
-/// [`load_voice_pack`] + [`select_voice_style`](super::select_voice_style) +
-/// [`split_voice_style`](super::split_voice_style).
-#[deprecated(note = "Use load_voice_pack + select_voice_style + split_voice_style")]
-pub fn load_voice_style<R: Runtime<DType = DType>>(
-    path: impl AsRef<Path>,
-    device: &R::Device,
-) -> Result<Tensor<R>> {
-    load_voice_pack::<R>(path, device)
-}

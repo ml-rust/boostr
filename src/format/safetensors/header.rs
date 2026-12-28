@@ -63,6 +63,14 @@ impl SafeTensors {
         })?;
         let header_size = u64::from_le_bytes(buf);
 
+        const MAX_HEADER_SIZE: u64 = 100 * 1024 * 1024;
+        if header_size > MAX_HEADER_SIZE {
+            return Err(Error::ModelError {
+                reason: format!(
+                    "header size {header_size} exceeds 100 MB SafeTensors limit ({MAX_HEADER_SIZE} bytes)"
+                ),
+            });
+        }
         if header_size > file_size - 8 {
             return Err(Error::ModelError {
                 reason: format!("header size {header_size} exceeds file size {file_size}"),
@@ -100,6 +108,14 @@ impl SafeTensors {
                     ),
                 })?;
         let header_size = u64::from_le_bytes(size_field);
+        const MAX_HEADER_SIZE: u64 = 100 * 1024 * 1024;
+        if header_size > MAX_HEADER_SIZE {
+            return Err(Error::ModelError {
+                reason: format!(
+                    "header size {header_size} exceeds 100 MB SafeTensors limit ({MAX_HEADER_SIZE} bytes)"
+                ),
+            });
+        }
         let header_end = usize::try_from(header_size)
             .ok()
             .and_then(|n| n.checked_add(8))

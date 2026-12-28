@@ -184,7 +184,11 @@ pub(super) fn read_tensor_info<R: Read>(r: &mut R, version: u32) -> Result<GgufT
     }
     let mut shape = Vec::with_capacity(n_dims as usize);
     for _ in 0..n_dims {
-        shape.push(read_len(r, version)? as usize);
+        let dim = read_len(r, version)?;
+        let dim = usize::try_from(dim).map_err(|_| Error::ModelError {
+            reason: format!("tensor '{name}' dimension {dim} exceeds usize::MAX"),
+        })?;
+        shape.push(dim);
     }
 
     let ggml_type_raw = read_u32(r)?;

@@ -29,6 +29,7 @@ impl Error {
 }
 
 /// boostr errors
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Error from numr operations

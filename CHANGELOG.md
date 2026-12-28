@@ -15,10 +15,16 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Numerical runtime support now requires numr 3.0.
 - Distributed inference transport now requires nexar 0.3 and wire protocol version 3, so update every node in a cluster together.
+- The root error enum is now non-exhaustive, so callers matching it must add a wildcard arm.
+- Removed the deprecated voice style loader alias; use the voice pack loader instead.
 
 ### Changed
 
 - Updated direct dependencies to newer compatible releases.
+
+### Fixed
+
+- Model loading rejects SafeTensors headers larger than 100 MB and GGUF tensor dimensions that overflow platform size limits.
 
 ## [0.16.1] - 2026-12-27
 

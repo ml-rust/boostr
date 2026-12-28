@@ -14,8 +14,6 @@ pub use super::duration_predictor::{DurationPredictor, decode_durations, length_
 pub use super::frame_predictor::{EnergyPredictor, FramePredictor, PitchPredictor};
 pub use super::generator::{GeneratorStftParams, IStftNetGenerator, IStftNetGeneratorOpts};
 pub use super::kokoro_v2::{KokoroModelV2, alignment_matrix_from_durations};
-#[allow(deprecated)]
-pub use super::loader::load_voice_style;
 pub use super::loader::{
     load_bilstm, load_linear_tensors, load_lstm_direction, load_plain_conv1d, load_voice_pack,
     load_weight_norm_pair, load_weight_normed_conv1d,

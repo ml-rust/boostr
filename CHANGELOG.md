@@ -13,13 +13,13 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
-- Numerical runtime support now requires numr 3.0.
-- Distributed inference transport now requires nexar 0.3 and wire protocol version 3, so update every node in a cluster together.
+- Distributed inference transport now requires wire protocol version 3, so update every node in a cluster together.
 - The root error enum is now non-exhaustive, so callers matching it must add a wildcard arm.
 - Removed the deprecated voice style loader alias; use the voice pack loader instead.
 
 ### Changed
 
+- Numerical runtime support now requires numr 3.0, and distributed inference transport now requires nexar 0.3.
 - Updated direct dependencies to newer compatible releases.
 
 ### Fixed

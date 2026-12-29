@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "boostr"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1247,13 +1247,14 @@ dependencies = [
 
 [[package]]
 name = "nexar"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a5b87f2334dfc6dbbbc8ba10bc259ff330120e743ba41f5c2aa93f63435f6ea"
+checksum = "6769ea36a1b2c52475457d844bb9eb40fb3a52023397a2c8b70ede97119bca24"
 dependencies = [
  "bytes",
  "crossbeam-queue",
  "futures",
+ "half",
  "quinn",
  "rcgen",
  "rkyv",
@@ -1329,9 +1330,9 @@ dependencies = [
 
 [[package]]
 name = "numr"
-version = "2.1.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa1f12e377bd6dd5e4e252f9bf3d6ef04f9ad289073039b39092b47ce97ac281"
+checksum = "664e33807766afaf818327f6d2c2c128db6c3e6f9f7581b39993d8d1b277ebba"
 dependencies = [
  "bytemuck",
  "cudarc",

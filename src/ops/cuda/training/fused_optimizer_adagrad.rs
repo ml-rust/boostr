@@ -25,8 +25,10 @@ pub(super) fn fused_adagrad_step_impl(
     let suffix = kernel_suffix(dtype)?;
     let kernel_name = format!("fused_adagrad_{}", suffix);
 
-    let new_param = param.clone();
-    let new_accum = accum.clone();
+    // The kernels index flat memory, so a strided view is copied first.
+    let grad = grad.contiguous()?;
+    let new_param = param.contiguous()?;
+    let new_accum = accum.contiguous()?;
 
     let device_index = param.device().id();
     let module = kernels::get_or_load_module(client.context(), device_index, FUSED_ADAGRAD_MODULE)?;

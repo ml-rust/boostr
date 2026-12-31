@@ -28,9 +28,11 @@ pub(super) fn fused_sgd_step_impl(
     let suffix = kernel_suffix(dtype)?;
     let kernel_name = format!("fused_sgd_{}", suffix);
 
-    let new_param = param.clone();
+    // The kernels index flat memory, so a strided view is copied first.
+    let grad = grad.contiguous()?;
+    let new_param = param.contiguous()?;
     let new_buf = match momentum_buf {
-        Some(buf) => buf.clone(),
+        Some(buf) => buf.contiguous()?,
         None => Tensor::<CudaRuntime>::zeros(param.shape(), dtype, param.device())?,
     };
     let has_buf = momentum_buf.is_some();

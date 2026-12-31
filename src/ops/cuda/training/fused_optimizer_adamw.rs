@@ -35,10 +35,11 @@ pub(super) fn fused_adamw_step_impl(
     let suffix = kernel_suffix(dtype)?;
     let kernel_name = format!("fused_adamw_{}", suffix);
 
-    // Clone param, m, v for in-place update
-    let new_param = param.clone();
-    let new_m = m.clone();
-    let new_v = v.clone();
+    // The kernels index flat memory, so a strided view is copied first.
+    let grad = grad.contiguous()?;
+    let new_param = param.contiguous()?;
+    let new_m = m.contiguous()?;
+    let new_v = v.contiguous()?;
 
     let device_index = param.device().id();
     let module = kernels::get_or_load_module(client.context(), device_index, FUSED_ADAMW_MODULE)?;
@@ -128,7 +129,8 @@ pub(super) fn fused_multi_tensor_adamw_impl(
 
     let num_groups = groups.len();
 
-    // Clone tensors for in-place update
+    // Copies of strided gradients, held until the kernel is launched.
+    let mut flat_grads: Vec<Tensor<CudaRuntime>> = Vec::with_capacity(num_groups);
     let mut results: Vec<(
         Tensor<CudaRuntime>,
         Tensor<CudaRuntime>,
@@ -141,9 +143,11 @@ pub(super) fn fused_multi_tensor_adamw_impl(
     cum_sizes_host.push(0);
 
     for (param, grad, m, v) in groups {
-        let new_param = (*param).clone();
-        let new_m = (*m).clone();
-        let new_v = (*v).clone();
+        // The kernel indexes flat memory, so a strided view is copied first.
+        let grad = grad.contiguous()?;
+        let new_param = param.contiguous()?;
+        let new_m = m.contiguous()?;
+        let new_v = v.contiguous()?;
 
         ptrs_host.push(new_param.ptr());
         ptrs_host.push(grad.ptr());
@@ -154,6 +158,7 @@ pub(super) fn fused_multi_tensor_adamw_impl(
         total_n += n;
         cum_sizes_host.push(total_n as i32);
 
+        flat_grads.push(grad);
         results.push((new_param, new_m, new_v));
     }
 

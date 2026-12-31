@@ -5,6 +5,7 @@
 use crate::error::{Error, Result};
 use crate::ops::traits::FusedOptimizerOps;
 use numr::dtype::DType;
+use numr::runtime::Runtime;
 use numr::runtime::wgpu::{WgpuClient, WgpuRuntime, get_buffer};
 use numr::tensor::Tensor;
 use wgpu::BufferUsages;
@@ -116,11 +117,13 @@ impl FusedOptimizerOps<WgpuRuntime> for WgpuClient {
         Tensor<WgpuRuntime>,
     )> {
         validate_f32(param, "fused_adamw")?;
+        // The shaders index flat memory, so a strided view is copied first.
+        let grad = grad.contiguous()?;
         let n: usize = param.shape().iter().product();
 
-        let new_param = param.clone();
-        let new_m = m.clone();
-        let new_v = v.clone();
+        let new_param = param.contiguous()?;
+        let new_m = m.contiguous()?;
+        let new_v = v.contiguous()?;
 
         let p_buf = get_buffer(new_param.storage().ptr()).ok_or_else(|| Error::KernelError {
             reason: "param buffer not found".into(),
@@ -172,12 +175,14 @@ impl FusedOptimizerOps<WgpuRuntime> for WgpuClient {
         nesterov: bool,
     ) -> Result<(Tensor<WgpuRuntime>, Tensor<WgpuRuntime>)> {
         validate_f32(param, "fused_sgd")?;
+        // The shaders index flat memory, so a strided view is copied first.
+        let grad = grad.contiguous()?;
         let n: usize = param.shape().iter().product();
 
-        let new_param = param.clone();
+        let new_param = param.contiguous()?;
         let has_buf = momentum_buf.is_some();
         let new_buf = match momentum_buf {
-            Some(b) => b.clone(),
+            Some(b) => b.contiguous()?,
             None => Tensor::<WgpuRuntime>::zeros(param.shape(), DType::F32, param.device())?,
         };
 
@@ -231,10 +236,12 @@ impl FusedOptimizerOps<WgpuRuntime> for WgpuClient {
         wd: f64,
     ) -> Result<(Tensor<WgpuRuntime>, Tensor<WgpuRuntime>)> {
         validate_f32(param, "fused_adagrad")?;
+        // The shaders index flat memory, so a strided view is copied first.
+        let grad = grad.contiguous()?;
         let n: usize = param.shape().iter().product();
 
-        let new_param = param.clone();
-        let new_accum = accum.clone();
+        let new_param = param.contiguous()?;
+        let new_accum = accum.contiguous()?;
 
         let p_buf = get_buffer(new_param.storage().ptr()).ok_or_else(|| Error::KernelError {
             reason: "param buffer not found".into(),
@@ -294,12 +301,22 @@ impl FusedOptimizerOps<WgpuRuntime> for WgpuClient {
         Tensor<WgpuRuntime>,
     )> {
         validate_f32(param, "fused_lamb")?;
+        // The shaders index flat memory, so a strided view is copied first.
+        let grad = grad.contiguous()?;
         let n: usize = param.shape().iter().product();
 
-        // For LAMB, param buffer is used to store the update vector
-        let update = param.clone();
-        let new_m = m.clone();
-        let new_v = v.clone();
+        // The shader reads the parameter and writes the update in one buffer. A
+        // clone shares storage, so the caller's parameter needs a real copy.
+        let param = param.contiguous()?;
+        let update = Tensor::<WgpuRuntime>::empty(param.shape(), DType::F32, param.device())?;
+        WgpuRuntime::copy_within_device(
+            param.storage().ptr(),
+            update.storage().ptr(),
+            n * DType::F32.size_in_bytes(),
+            param.device(),
+        )?;
+        let new_m = m.contiguous()?;
+        let new_v = v.contiguous()?;
 
         let u_buf = get_buffer(update.storage().ptr()).ok_or_else(|| Error::KernelError {
             reason: "update buffer not found".into(),

@@ -34,8 +34,11 @@ pub(super) fn fused_lamb_step_impl(
     let suffix = kernel_suffix(dtype)?;
     let kernel_name = format!("fused_lamb_{}", suffix);
 
-    let new_m = m.clone();
-    let new_v = v.clone();
+    // The kernels index flat memory, so a strided view is copied first.
+    let param = param.contiguous()?;
+    let grad = grad.contiguous()?;
+    let new_m = m.contiguous()?;
+    let new_v = v.contiguous()?;
     let update = Tensor::<CudaRuntime>::zeros(param.shape(), dtype, param.device())?;
 
     let device_index = param.device().id();

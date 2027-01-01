@@ -41,6 +41,8 @@ impl FusedFp8TrainingOps<WgpuRuntime> for WgpuClient {
         loss_scale: f64,
     ) -> Result<(Tensor<WgpuRuntime>, f64, bool)> {
         validate_f32(grad, "fused_grad_unscale_clip")?;
+        // The shader indexes flat memory, so a strided view is copied first.
+        let grad = grad.contiguous()?;
         let n: usize = grad.shape().iter().product();
 
         // Allocate a fresh output tensor — can't alias grad (read vs read_write conflict)

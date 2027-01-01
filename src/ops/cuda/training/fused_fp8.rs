@@ -40,7 +40,10 @@ impl FusedFp8TrainingOps<CudaRuntime> for CudaClient {
         let dtype = grad.dtype();
         let suffix = kernel_suffix(dtype)?;
 
-        let out = grad.clone();
+        // The kernels index flat memory, so a strided view is copied first.
+        // Allocate a fresh output tensor so the caller's grad is never overwritten.
+        let grad = grad.contiguous()?;
+        let out = Tensor::<CudaRuntime>::empty(grad.shape(), dtype, grad.device())?;
 
         let device_index = grad.device().id();
         let module = kernels::get_or_load_module(

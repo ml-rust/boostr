@@ -9,6 +9,14 @@ boostr uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.1] - 2027-01-01
+
+### Fixed
+
+- Fused AdamW, SGD, Adagrad, and LAMB optimizer steps on CUDA and WebGPU now copy strided gradients and state tensors before running, so transposed weights such as LoRA factors update the correct elements.
+- Fused LAMB on WebGPU now writes its update to a separate buffer instead of overwriting the caller's parameter tensor.
+- Fused gradient unscaling and clipping on CUDA and WebGPU now copy strided gradients before running, and CUDA writes to a fresh output tensor instead of overwriting the caller's gradient.
+
 ## [0.17.0] - 2026-12-28
 
 ### Breaking
